@@ -15,7 +15,8 @@ from typing import NamedTuple
 from pathlib import Path
 
 
-from .agent import (INPUT_NO_USAGE, MAX_ITERATIONS, LlmNoTimeLeft, extract_json, input_completeness,
+from .agent import (INPUT_NO_USAGE, MAX_ITERATIONS, LlmNoTimeLeft, call_incomplete, extract_json,
+                    input_completeness,
                     llm_deadline, output_completeness,
                     output_truncated, run_agent)
 from .config import (DBT_DATABASE_PLACEHOLDER, PKG_ROOT, Config, env_seconds,
@@ -2252,9 +2253,10 @@ async def review_mr(cfg: Config, mr_id: str, profile_name: str | None = None,
             # 變少,A/B 比較就會高估完整管線。用三態判斷,「被截斷」與「端點沒回報結束原因
             # (無法確認)」都標成不完整(truncated=True),比較時不把它當成完整的一份;
             # completeness 另外記是哪一種。
-            completeness = output_completeness(meta, profile.max_output_tokens)
-            report["completeness"] = completeness
-            report["truncated"] = completeness != "complete"
+            # 輸入沒讀完(或無法確認)也算不完整:看著殘缺的 MR 審出來的報告一樣不能拿來比
+            report["completeness"] = output_completeness(meta, profile.max_output_tokens)
+            report["input_completeness"] = input_completeness(meta)
+            report["truncated"] = call_incomplete(meta, profile) is not None
             return report
 
         # dbt 專案的取回也要隔離:它自己有 catch-all,但讀 dbt_project.yml 判斷專案

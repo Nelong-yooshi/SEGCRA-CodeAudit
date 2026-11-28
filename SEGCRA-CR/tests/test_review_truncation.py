@@ -351,22 +351,24 @@ def test_截斷的判斷(meta, limit, expected):
 
 
 def test_測資生成與主審查用同一個完整度判斷(monkeypatch):
-    """端點碰到上限卻回 `stop` 時,兩邊都要當成截斷;判斷只有一份(output_completeness),
-    改一邊另一邊跟著變。"""
+    """端點碰到上限卻回 `stop` 時,兩邊都要當成截斷;判斷只有一份(agent.call_incomplete 裡的
+    output_completeness),改一邊另一邊跟著變。"""
     cfg = load_config()
     limit = cfg.role_profile("testgen").max_output_tokens
     calls = []
 
     async def fake_run_agent(cfg_, profile, system, user, hub=None, **kw):
         calls.append(1)
-        kw["meta"].update({"finish_reason": "stop", "completion_tokens": limit})
+        kw["meta"].update({"finish_reason": "stop", "completion_tokens": limit, **READ})
         return json.dumps({"schema_ddl": [], "conditions": [{"id": "C1"}], "cases": []})
 
     monkeypatch.setattr(spec_exec, "run_agent", fake_run_agent)
     plan, gaps, _ = asyncio.run(spec_exec.generate_cases(cfg, "R-999", "規格", max_attempts=2))
     assert len(calls) == 2 and plan["cases"] == []
     assert "截斷" in gaps[0] and "2/2" in gaps[0]
-    assert spec_exec.output_completeness is agent.output_completeness
+    # 測資生成、仲裁、冷讀、起草、對照組都只看 call_incomplete(輸出與輸入一起),主審查也用同一份
+    assert spec_exec.call_incomplete is agent.call_incomplete
+    assert pipeline.call_incomplete is agent.call_incomplete
     assert pipeline.output_completeness is agent.output_completeness
 
 

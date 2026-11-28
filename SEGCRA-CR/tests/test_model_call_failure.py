@@ -660,7 +660,7 @@ def test_逾時沒被縮短時不加說明():
 
 # ─────────────── baseline 對照組也要查完整度(被切也當完整會高估完整管線)───────────────
 
-def _baseline_report(monkeypatch, tmp_path, *, truncated):
+def _baseline_report(monkeypatch, tmp_path, *, truncated, read="complete"):
     """跑一次裸模型對照組,run_agent 回一份(視情況被截斷的)報告。"""
     fixtures, output = tmp_path / "fixtures", tmp_path / "out"
     fixtures.mkdir()
@@ -677,9 +677,11 @@ def _baseline_report(monkeypatch, tmp_path, *, truncated):
     async def run_agent(cfg, profile, system, user, hub, meta=None, **kw):
         if meta is not None and truncated:
             meta["finish_reason"] = "length"
+            meta["input_completeness"] = "complete"   # 端點回報讀完了
             meta["completion_tokens"] = profile.max_output_tokens
         elif meta is not None:
             meta["finish_reason"] = "stop"
+            meta["input_completeness"] = read
         return '{"summary": "對照", "findings": []}'
 
     monkeypatch.setattr(pipeline, "run_agent", run_agent)
@@ -696,3 +698,10 @@ def test_baseline被截斷時報告標出truncated(monkeypatch, tmp_path):
 def test_baseline沒截斷時truncated為False(monkeypatch, tmp_path):
     report = _baseline_report(monkeypatch, tmp_path, truncated=False)
     assert report["truncated"] is False
+
+
+@pytest.mark.parametrize("read", ["truncated", "unknown"])
+def test_baseline輸入沒讀完也算不完整(monkeypatch, tmp_path, read):
+    """看著殘缺的 MR 審出來的對照組報告,一樣不能拿來比。"""
+    report = _baseline_report(monkeypatch, tmp_path, truncated=False, read=read)
+    assert report["truncated"] is True and report["input_completeness"] == read

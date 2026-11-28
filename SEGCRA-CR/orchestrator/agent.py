@@ -158,6 +158,40 @@ def input_completeness(meta: dict) -> str:
     return got if got in _INPUT_RANK else "unknown"
 
 
+# 一次模型呼叫沒有完整結果的四種(call_incomplete 回的值)與說明文字
+CALL_OUTPUT_TRUNCATED = "output_truncated"
+CALL_INPUT_TRUNCATED = "input_truncated"
+CALL_OUTPUT_UNKNOWN = "output_unknown"
+CALL_INPUT_UNKNOWN = "input_unknown"
+CALL_INCOMPLETE_TEXT = {
+    CALL_OUTPUT_TRUNCATED: "輸出被長度上限切斷",
+    CALL_INPUT_TRUNCATED: "送出的 prompt 可能被端點截掉開頭,讀到的內容不完整",
+    CALL_OUTPUT_UNKNOWN: "端點沒有回報結束原因,無法確認輸出完整",
+    CALL_INPUT_UNKNOWN: "端點沒有回報讀入量(或不知道 num_ctx),無法確認輸入有讀完",
+}
+CALL_INPUT_KINDS = (CALL_INPUT_TRUNCATED, CALL_INPUT_UNKNOWN)
+
+
+def call_incomplete(meta: dict, profile) -> str | None:
+    """一次模型呼叫(run_agent 回填的 meta)有沒有完整的結果:完整回 None,否則回四種之一。
+
+    同時看輸出(output_completeness)與輸入(input_completeness)。確定的先講(被切斷、被截掉),
+    無法確認的後講;同一級裡輸出先講。**無法確認比照不完整**:沒有依據說它完整,就不能據以
+    自動放行、剔除案例或收下起草的內容。主審查、冷讀、測資生成、仲裁、知識起草、裸模型對照組
+    都只看這一個判斷。"""
+    out = output_completeness(meta, getattr(profile, "max_output_tokens", 0))
+    inp = input_completeness(meta)
+    if out == "truncated":
+        return CALL_OUTPUT_TRUNCATED
+    if inp == "truncated":
+        return CALL_INPUT_TRUNCATED
+    if out == "unknown":
+        return CALL_OUTPUT_UNKNOWN
+    if inp == "unknown":
+        return CALL_INPUT_UNKNOWN
+    return None
+
+
 def _record_input(meta: dict, round_no: int, prompt_tokens, sent_chars: int,
                   estimated: int, profile) -> None:
     """記下這一輪的判斷;只往差的方向改(sticky):任何一輪讀到被截的 prompt,後面幾輪接著用

@@ -238,7 +238,8 @@ async def draft_binding(cfg, directive_text: str, profile_name: str | None = Non
 
     回 None = 模型判定這句不是常設規範。起草**失敗**(截斷/解析不出/判是規範卻沒內容)
     丟 `DraftIncomplete`,讓呼叫端請人重試,不要跟「不是規定」混為一談。"""
-    from .agent import output_completeness, run_agent, strict_json_object
+    from .agent import (CALL_OUTPUT_TRUNCATED, CALL_OUTPUT_UNKNOWN, CALL_INCOMPLETE_TEXT, call_incomplete,
+                        run_agent, strict_json_object)
     from .tool_hub import ToolHub
     profile = cfg.profile(profile_name)
     meta: dict = {}
@@ -250,11 +251,13 @@ async def draft_binding(cfg, directive_text: str, profile_name: str | None = Non
     # + 嚴格解析(整段剛好一個 JSON 物件、沒有重複鍵、不走 json-repair)。少任何一項都是
     # 起草失敗(DraftIncomplete,請人重試),不是「不是規定」(回 None)——不然一句被切掉
     # 的指示、或靠 repair 補出半句話的輸出,會變成一條內容殘缺的 binding。
-    completeness = output_completeness(meta, profile.max_output_tokens)
-    if completeness != "complete":
+    # 輸入沒讀完(或無法確認)也一樣:讀到殘缺的指示,起草出來的內容不可信
+    incomplete = call_incomplete(meta, profile)
+    if incomplete is not None:
         raise DraftIncomplete(
-            "審查模型輸出被截斷,起草未完成" if completeness == "truncated"
-            else "審查模型沒有回報結束原因,無法確認輸出完整,起草未完成")
+            {CALL_OUTPUT_TRUNCATED: "審查模型輸出被截斷,起草未完成",
+             CALL_OUTPUT_UNKNOWN: "審查模型沒有回報結束原因,無法確認輸出完整,起草未完成"}.get(
+                incomplete, f"審查模型{CALL_INCOMPLETE_TEXT[incomplete]},起草未完成"))
     d = strict_json_object(raw)
     if d is None:
         raise DraftIncomplete(

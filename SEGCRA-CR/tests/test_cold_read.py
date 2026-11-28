@@ -9,6 +9,7 @@ import time
 
 import pytest
 
+from orchestrator import agent
 from orchestrator import cold_read as cr
 from orchestrator import pipeline
 from orchestrator.cold_read import (BINARY_NOTE, ColdRead, ColdReadError, Section,
@@ -44,6 +45,8 @@ def _fake_model(monkeypatch, reply, finish_reason="stop", calls=None, prompt_tok
                 meta["prompt_tokens"] = max(1, len(system + user) // 3)
             elif prompt_tokens is not None:
                 meta["prompt_tokens"] = prompt_tokens
+            # 照真的 run_agent:依讀入量記下輸入有沒有讀完(agent.input_read)
+            agent._record_input(meta, 1, meta.get("prompt_tokens"), len(system + user), 0, profile)
         return reply if isinstance(reply, str) else json.dumps(reply, ensure_ascii=False)
     monkeypatch.setattr(cr, "run_agent", fake)
 
@@ -346,6 +349,13 @@ def test_輸出被截斷時算失敗_即使解析得過(monkeypatch, reply):
         asyncio.run(cr.cold_read(load_config(), _mr()))
 
 
+def test_端點沒回報結束原因時算失敗_無法確認輸出完整(monkeypatch):
+    """跟其他呼叫模型的地方同一個判斷(call_incomplete):無法確認比照被截斷,不採用。"""
+    _fake_model(monkeypatch, '{"flagged": false, "quotes": []}', finish_reason=None)
+    with pytest.raises(cr.ColdReadTruncated, match="沒有回報結束原因"):
+        asyncio.run(cr.cold_read(load_config(), _mr()))
+
+
 def test_輸入超過預算時記成沒看完(monkeypatch):
     cfg = load_config()
     cfg.budget = {**cfg.budget, "cold_read": 80}
@@ -593,6 +603,7 @@ def _review(monkeypatch, tmp_path, cold_reply, mr_id="953", main=None, runner=No
         if meta is not None:
             meta.update(finish_reason="stop", completion_tokens=50,
                         prompt_tokens=max(1, len(system + user) // 3))
+            agent._record_input(meta, 1, meta["prompt_tokens"], len(system + user), 0, profile)
         return json.dumps(cold_reply, ensure_ascii=False)
 
     monkeypatch.setattr(pipeline, "run_agent", fake_main)
