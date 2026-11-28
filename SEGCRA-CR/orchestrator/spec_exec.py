@@ -2,9 +2,9 @@
 
 MR 的 SQL 不只要「看起來對」,還要「跑起來對」。流程:
 
-  0. 找 spec(確定性):從 MR 抓規則碼 R-xxx → 對應 specs/<code>.md;完全沒有
-     R 編號、且 config 的 dbt.enabled 開啟時(dbt model 常見情境),改依 model
-     檔名對應(見 dbt_impact.resolve_spec,#7 第 2 點)。
+  0. 找 spec(確定性):config 的 dbt.enabled 開啟時(部署端),依程式所在的 project
+     資料夾對到規格「基本資料」的序號(見 spec_index),MR 裡的 R 編號不參與;
+     dbt 關閉時從 MR 抓規則碼 R-xxx → 對應 specs/<code>.md。
      **找不到 spec = major finding「無規格可驗」→ 一律 needs_human**
      (「必跑」的意思:不是沒 spec 就跳過,而是沒 spec 就不能自動放行)。
      SQL 是 dbt 樣板時不送進沙盒(原樣執行只會得到語法錯誤,不代表程式有錯),
@@ -35,7 +35,8 @@ from decimal import Decimal
 from toolbox.gitlab import UNAVAILABLE_TEXT, fetch_file
 from .agent import (LlmNoTimeLeft, extract_json, is_timeout, output_completeness, run_agent,
                     strict_json_object)
-from .config import Config, PKG_ROOT
+from .config import Config, PKG_ROOT, check_config_file, env_int, env_text
+from .error_text import error_label
 from .isolation import run_in_thread
 from .text_fields import as_text
 
@@ -89,32 +90,43 @@ class SpecLookup(tuple):
     一份其實已經存在的規格,維運也看不出是 token 設錯了(#90 第 2 點)。
 
     代碼只放固定的英文短字串:它會被轉成給人看的訊息、貼回 MR,不可以帶原始錯誤。
+
+    `note` 是對不到規格時給人看的原因(例如「這個檔案不屬於任何 project」),寫進
+    「無規格可驗」那條 finding;只有 project 對應會給。
     """
 
-    def __new__(cls, code, text, unavailable=None):
+    def __new__(cls, code, text, unavailable=None, note=None):
         obj = super().__new__(cls, (code, text))
         obj.unavailable = unavailable
+        obj.note = note
         return obj
 
     def __getnewargs__(self):
         """複製與 pickle 都靠它。沒有的話 tuple 子類別會把 (code, text) 整個當成
         第一個參數傳回 __new__,三種都丟 TypeError —— 管線有 deepcopy(capture),
         踩到只是時間問題。"""
-        return (self[0], self[1], self.unavailable)
+        return (self[0], self[1], self.unavailable, self.note)
 
 
 async def find_spec(hub, mr: dict, *, by_path: bool = False) -> SpecLookup:
-    """回傳 SpecLookup(rule_code, spec_text, unavailable)。mock 模式讀本地 specs/;
-    real 模式**只**用 gitlab get_file 抓 repo 內 specs/<code>.md(讀正在審的那一版)。
-    都找不到 → (code|None, None);**拿不到**(環境問題)另外記在 `unavailable`。
+    """回傳 SpecLookup(rule_code, spec_text, unavailable, note)。
 
-    R 編號的比對邏輯不變(即使多個編號都對到既有規格,一律取第一個找到的)。
-    by_path 為 True **且完全沒有** R 編號時,才改依 model 檔名對應規格:
-      * by_path 由呼叫端依 config 的 dbt.enabled 傳入,**預設 False**——跟展開器
-        同一個開關,合併後正式審查的行為完全不變,確認後才一起開
-      * 只在沒有 R 編號時才試,避免蓋掉「MR 提到了編號、但規格真的不存在」
-        這種需要如實回報成「無規格」的情況
+    by_path 為 True(呼叫端依 config 的 dbt.enabled 傳入,部署端):**只**依程式所在的
+    project 資料夾對規格(見 spec_index),MR 裡的 R 編號與檔名都不參與——R 編號等於讓
+    送審者自己挑規格。對照表用這次審查設定的那一份(spec_index.use_index);沒有設定時
+    (直接呼叫、測試)當場讀一份。對不到的原因放在 note。
+
+    by_path 為 False(dbt 關閉):mock 模式讀本地 specs/;real 模式**只**用 gitlab get_file
+    抓 repo 內 specs/<code>.md(讀正在審的那一版)。多個編號都對到既有規格時取第一個找到的。
+    都找不到 → (code|None, None);**拿不到**(環境問題)另外記在 `unavailable`。
     """
+    if by_path:
+        from . import spec_index      # 延遲匯入,與 dbt 相關的模組一致
+        index = spec_index.current_index()
+        if index is None:
+            index = spec_index.load_index({})
+        choice = spec_index.choose(index, mr.get("files", []))
+        return SpecLookup(choice.code, choice.text, choice.unavailable, choice.note)
     codes = extract_rule_codes(mr)
     # **real 模式不讀工具內建的 specs/**:那份是評測與離線開發用的樣本,不是
     # 正式環境的規格。先讀本地的話,MR 改了 specs/R-093.md 時執行驗證拿到的
@@ -146,59 +158,7 @@ async def find_spec(hub, mr: dict, *, by_path: bool = False) -> SpecLookup:
             # 拿到了,但不是規格的格式。**不可以當成不存在**:那會叫開發者去補一份
             # 已經在 repo 裡的檔案,而真正的問題是這個檔被改壞了或放錯了。
             unavailable = unavailable or "not_a_spec"
-    if by_path and not codes:
-        found, by_path_unavailable = await _find_spec_by_path(hub, mr)
-        if found is not None:
-            return SpecLookup(found[0], found[1])
-        unavailable = unavailable or by_path_unavailable
     return SpecLookup(codes[0] if codes else None, None, unavailable)
-
-
-async def _find_spec_by_path(hub, mr: dict) -> tuple[tuple[str, str] | None, str | None]:
-    """依 model 檔名對應規格(dbt_impact.resolve_spec)。只由 find_spec() 在完全
-    沒有 R 編號時呼叫。回傳 ((code, text) 或 None, 「拿不到」的代碼或 None)。
-
-    **拿不到也要分出來**:dbt 的 model 沒有 R 編號,走的就是這條路;只回 None 的話,
-    token 沒設一樣會變成「沒有規格」—— 跟 R 編號那條是同一個病(#90 第 2 點)。
-
-    查找順序與上面 R 編號那段相同:**先查本機 specs/,再問 GitLab**。管線呼叫時
-    hub 一定存在,所以本機這段不能只在 hub 為 None 時才走,否則 mock 模式(demo、
-    golden set)永遠找不到本機規格。
-      * 本機:列得出 specs/ 底下實際有哪些檔,拿到 resolve_spec 的完整語意
-        (大小寫落差不採用、多個候選不自行擇一)
-      * GitLab:目前沒有列目錄的工具(見 docs/09-dbt展開與反查.md 的已知限制),
-        改成逐一探測候選路徑——跟 R 編號的做法一致,不新增任何 API 面
-    """
-    from .dbt_impact import resolve_spec   # 延遲匯入,避免無關呼叫端多背一份相依
-
-    paths = [f["path"] for f in mr.get("files", []) if f.get("path")]
-    if not paths:
-        return None, None
-
-    available = ([f"specs/{p.name}" for p in SPECS_DIR.glob("*.md") if p.is_file()]
-                 if SPECS_DIR.is_dir() else [])
-    for path in paths:
-        match = resolve_spec(path, available)
-        if match.spec_path:
-            local = SPECS_DIR / match.spec_path.rsplit("/", 1)[-1]
-            if local.is_file():   # available 就是列這個目錄得來的,理論上必成立
-                return (local.stem, local.read_text(encoding="utf-8")), None
-
-    if hub is None:
-        return None, None
-    unavailable = None
-    for path in paths:
-        for candidate in resolve_spec(path, ()).candidates:   # 只要候選路徑,不比對存在與否
-            txt, reason = fetch_file(candidate)               # 同上:不指定 ref
-            if reason:
-                unavailable = unavailable or reason
-                continue
-            if txt is None:
-                continue
-            if _is_spec_text(txt):
-                return (candidate.rsplit("/", 1)[-1][:-len(".md")], txt), None
-            unavailable = unavailable or "not_a_spec"
-    return None, unavailable
 
 
 # ------------------------------------------------------------------ 1. 測資生成
@@ -285,6 +245,9 @@ TESTGEN_SYSTEM = """你是測試資料工程師。給你一份異常交易規則
                               HAVING SUM(amount) >= 100000) THEN 1 ELSE 0 END
    限制:**單一 SELECT、不得有分號或註解、不得出現 INSERT/UPDATE/DELETE/DROP/
    CREATE/ALTER/EXEC 等會改變狀態的字**(不符會被忽略,那個條件就失去這道檢查)。
+   **日期一律寫成字面值**(例如 `tx_time >= '{win_start}'`),不要用自訂參數:
+   判斷式是單獨執行的,用了沒有宣告的變數會整條算不出來。
+   (`@start_date` / `@end_date` 這兩個會自動宣告,用它們沒問題。)
    這些查詢會在沙盒上逐條執行,用來驗:基準讓該分支每一條都成立、
    變體**只有**被指定的那一條不成立。所以變體要精準。
 8. 資料庫是 MS SQL(SQL Server),schema_ddl 一律用 T-SQL 型別
@@ -313,6 +276,27 @@ _CHECK_SQL_FORBIDDEN = re.compile(
     r"exec|execute|backup|restore|shutdown|openrowset|opendatasource|bulk|"
     r"commit|rollback|waitfor|begin|while|goto|declare|set)\b"
     r"|\b(xp_|sp_)")
+
+
+# 受審 SQL 與判斷式共用的參數宣告。規格裡的條件常常寫成「在執行窗內」,模型產生的
+# 判斷式就會直接用 @start_date / @end_date —— 而判斷式是**單獨**送進沙盒跑的,沒有
+# 宣告就回錯誤 137(Must declare the scalar variable),整個案例變成「標籤未驗證」。
+# 兩邊用同一組值,條件的語意才跟受審 SQL 執行時一致。
+_WINDOW_PARAMS = (("@start_date", f"DATE = '{WIN_START}'"),
+                  ("@end_date", f"DATE = '{WIN_END}'"))
+
+
+def _window_decls(text: str) -> str:
+    """這段 SQL 用到的執行窗參數的 DECLARE(沒用到就回空字串)。"""
+    used = [f"{name} {spec}" for name, spec in _WINDOW_PARAMS
+            if re.search(rf"{name}\b", text, re.I)]
+    return "DECLARE " + ", ".join(used) + ";\n" if used else ""
+
+
+# 判斷式用到我們不知道的參數時,SQL Server 回的是同一個錯誤 137。要分得出來:
+# 「我們沒宣告」跟「條件本身寫錯」對看報告的人是兩件事 —— 前者是我們沒驗到,
+# 後者是測資或規格有問題。
+_UNDECLARED_RE = re.compile(r'(?i)must declare the scalar variable\s+"?(@\w+)"?')
 
 
 def _wrap_check_sql(q: str) -> str:
@@ -528,6 +512,10 @@ def _rows_fit_ddl(rows, cols_by_table: dict[str, list[dict]]) -> str:
     return ""
 
 
+# 條件的判斷式因為形狀不合法被拿掉時,原因記在條件的這個欄位(_eval_conditions 據此寫出原因)
+CHECK_SQL_DROPPED = "_check_sql_dropped"
+
+
 def _shape_check(plan: dict) -> tuple[dict, list[str], list[dict]]:
     """確定性檢查測資計畫:JSON 形狀 + 逐條件 true/false 覆蓋。
     回傳 (清洗後 plan, coverage_gaps, dropped_malformed)。"""
@@ -539,11 +527,13 @@ def _shape_check(plan: dict) -> tuple[dict, list[str], list[dict]]:
     for c in plan.get("conditions", []):
         if not (isinstance(c, dict) and c.get("id") and c.get("desc")):
             continue
-        # check_sql 是**可選**的(#23 第 3 點):沒給就不做標籤一致性檢查,行為同以往。
-        # 給了但形狀不合法 → 丟掉那個欄位而不是丟掉整個條件:條件本身是好的,
-        # 只是附帶的判斷式不能用,不該因此讓這個條件的案例全部消失。
+        # check_sql 沒給或被拿掉時,這個條件的案例標籤驗不到 → 記成待驗證,執行驗證不算通過
+        # (見 gaps_and_passed)。給了但形狀不合法 → 丟掉那個欄位而不是丟掉整個條件:條件本身
+        # 是好的,只是附帶的判斷式不能用,不該因此讓這個條件的案例全部消失。拿掉的原因
+        # 留在條件上(CHECK_SQL_DROPPED),報告才說得出是「被拿掉」而不是「沒寫」。
         if "check_sql" in c and not _check_sql_ok(c.get("check_sql")):
             c = {k: v for k, v in c.items() if k != "check_sql"}
+            c[CHECK_SQL_DROPPED] = "判斷式(check_sql)形狀不合法(非單一 SELECT、含分號/註解/狀態變更),已拿掉"
             dropped.append({"case": {"condition_id": c["id"]},
                             "reason": "條件的 check_sql 形狀不合法(非單一 SELECT、含分號/註解/狀態變更),已忽略"})
         conds.append(c)
@@ -1046,7 +1036,8 @@ async def generate_cases(cfg: Config, spec_code: str, spec_text: str,
             raw = await run_agent(cfg, profile, system, user, hub=None,
                                   use_tools=False, verbose=False, meta=meta)
         except Exception as e:   # LLM 傳輸層失敗(連線/逾時)→ 降級為「測資生成失敗」,不炸管線
-            llm_error = f"{type(e).__name__}: {e}"
+            # 只放例外型別與狀態碼,不放原文(會進報告與 MR 留言;原文可能帶金鑰或主機,見 error_text)
+            llm_error = error_label(e)
             timed_out = timed_out or is_timeout(e)
             if isinstance(e, LlmNoTimeLeft):
                 break        # 剩的時間不夠:不再重試(再送也一樣不送)
@@ -1200,14 +1191,17 @@ _WRAPPED = re.compile(r"\s*(?:WITH\b[\s\S]*?\bINSERT\b|INSERT\b|CREATE\s+(?:OR\s
 def _sandbox_params() -> dict:
     """沙盒連線設定:環境變數優先,沒設就讀 config/sandbox.env(不進版控)。"""
     env_file = PKG_ROOT / "config" / "sandbox.env"
+    check_config_file(env_file, secret=True)   # 含沙盒密碼:群組或其他人讀得到就停
     if env_file.exists():
         for line in env_file.read_text(encoding="utf-8").splitlines():
             if "=" in line and not line.lstrip().startswith("#"):
                 k, v = line.split("=", 1)
                 os.environ.setdefault(k.strip(), v.strip())
-    return {"server": os.environ.get("SANDBOX_MSSQL_HOST", "127.0.0.1"),
-            "port": int(os.environ.get("SANDBOX_MSSQL_PORT", "1433")),
-            "user": os.environ.get("SANDBOX_MSSQL_USER", "sa"),
+    # 設了但是空的就停(_env_text):空的主機名連到哪裡看連線函式庫的預設,可能不是沙盒那台,
+    # MR 的 SQL 不能拿 sa 去那裡跑。環境變數(含空的)優先於 sandbox.env(上面用 setdefault 讀)
+    return {"server": env_text("SANDBOX_MSSQL_HOST", "127.0.0.1"),
+            "port": env_int("SANDBOX_MSSQL_PORT", 1433, hi=65535),
+            "user": env_text("SANDBOX_MSSQL_USER", "sa"),
             "password": os.environ.get("SANDBOX_MSSQL_PASSWORD", ""),
             "login_timeout": 10, "timeout": 120}
 
@@ -1345,15 +1339,7 @@ def prepare_sql(sql: str) -> str:
         except Exception:
             pass
     body = _SYSDATE.sub(f"CAST('{WIN_END}' AS DATETIME2)", body)
-    decl = []
-    if re.search(r"@start_date\b", body, re.I):
-        decl.append(f"@start_date DATE = '{WIN_START}'")
-    if re.search(r"@end_date\b", body, re.I):
-        decl.append(f"@end_date DATE = '{WIN_END}'")
-    head = "SET NOCOUNT ON; SET DATEFORMAT ymd;\n"
-    if decl:
-        head += "DECLARE " + ", ".join(decl) + ";\n"
-    return head + body
+    return "SET NOCOUNT ON; SET DATEFORMAT ymd;\n" + _window_decls(body) + body
 
 
 def _drop_stale_sandbox_dbs(admin) -> None:
@@ -1414,11 +1400,18 @@ def _eval_conditions(cursor, conds: list[dict]) -> tuple[dict[str, bool] | None,
     for c in conds:
         q = c.get("check_sql")
         if not q:
+            if c.get(CHECK_SQL_DROPPED):
+                return None, f"條件 {c.get('id')} 的{c[CHECK_SQL_DROPPED]}"
             return None, f"條件 {c.get('id')} 沒有判斷式(check_sql)"
         try:
-            cursor.execute(_wrap_check_sql(q))
+            cursor.execute(_window_decls(q) + _wrap_check_sql(q))
             row = cursor.fetchone()
         except Exception as e:
+            undeclared = _UNDECLARED_RE.search(str(e))
+            if undeclared:
+                return None, (f"條件 {c.get('id')} 的判斷式用了沒有宣告的參數 "
+                              f"{undeclared.group(1)}(執行窗的 @start_date / @end_date "
+                              f"已經自動宣告):這是判斷式本身的問題,不是條件不成立")
             return None, f"條件 {c.get('id')} 的判斷式執行失敗:{str(e)[:120]}"
         if not row:
             return None, f"條件 {c.get('id')} 的判斷式沒有回傳值"
@@ -2030,24 +2023,38 @@ def _apply_label_checks(plan: dict, results: list[dict], truth: dict) -> None:
 
 
 def _unverified(case_results: list[dict]) -> list[dict]:
-    """標籤完全沒驗到的案例(判斷式缺漏或算不出來)。"""
-    return [{"case_id": r.get("case_id"), "reason": r["label_unverified"]}
-            for r in case_results if r.get("label_unverified")]
+    """標籤沒驗到的案例(沒有判斷式、判斷式被拿掉、判斷式執行失敗或沒回值)。
+
+    被仲裁剔除的不算在這裡:剔除本身已經列進覆蓋缺口,再算一次就重複了。"""
+    return [{"case_id": r.get("case_id"), "condition_id": r.get("condition_id"),
+             "reason": r["label_unverified"]}
+            for r in case_results if r.get("label_unverified") and not r.get("dropped")]
 
 
-def _unverified_note(case_results: list[dict]) -> str:
-    """寫進「執行驗證通過」那條 finding 的一句話:標籤有沒有真的驗到。
+LABEL_UNVERIFIED_TITLE = "[執行驗證] 案例的標籤沒有驗到"
 
-    刻意**不**列入覆蓋缺口:舊格式的凍結測資根本沒有 check_sql,列入的話它們會
-    全部變成「不通過」——那是另一回事,不是這次驗證的品質問題。但也不能不講:
-    「案例皆符合預期」在標籤完全沒驗到的時候,證明力比看起來小得多。
-    """
+
+def _unverified_finding(path: str, spec_code: str, case_results: list[dict]) -> dict | None:
+    """標籤沒驗到的案例記成**待驗證**(帶 stage):行為符合預期,但沒辦法確認資料真的測到
+    它宣稱的那一條,所以不是確定的缺陷,也不能當成驗過了。
+
+    「沒驗到」是模型可以決定的(判斷式是模型寫的,不寫或寫錯格式就沒驗到),所以這裡不能
+    比「驗過但不對」寬:後者讓執行驗證不通過,前者也一樣不通過(gaps_and_passed)。"""
     bad = _unverified(case_results)
     if not bad:
-        return ""
-    return (f"另外有 {len(bad)}/{len(case_results)} 個案例的標籤未經驗證"
-            f"(無法確認資料真的測到它宣稱的那一條):{bad[0]['reason']}"
-            + ("等" if len(bad) > 1 else "") + "。")
+        return None
+    total = sum(1 for r in case_results if not r.get("dropped"))
+    by_reason: dict[str, list[str]] = {}
+    for b in bad:
+        by_reason.setdefault(b["reason"], []).append(str(b["case_id"]))
+    parts = [f"{reason}(案例 {'、'.join(ids[:10])}{'等' if len(ids) > 10 else ''})"
+             for reason, ids in by_reason.items()]
+    return {**_finding(
+        path, "major", LABEL_UNVERIFIED_TITLE,
+        f"規則 {spec_code}:{len(bad)}/{total} 個案例的標籤沒有驗到,無法確認測資真的測到它宣稱的"
+        f"那一條條件;這部分沒有經過執行驗證,記成待驗證,本 MR 不得自動放行。原因:" + ";".join(parts),
+        "請人工依核定規格核對這些條件;判斷式寫錯或缺漏時,重新觸發審查讓測資重新生成。"),
+        "stage": EXEC_STAGE}
 
 
 def _label_gaps(case_results: list[dict]) -> list[str]:
@@ -2113,6 +2120,9 @@ def gaps_and_passed(plan: dict, ex: dict, base_gaps=(),
 
     `base_gaps` 是前面已經累積的缺口(生成階段的覆蓋檢查、仲裁剔除的案例);
     `faults` 是仲裁判成「SQL 錯」的案例(腳本那邊是 `mismatches`)。
+
+    標籤沒驗到的案例(`_unverified`)不列進缺口(它們另外記成待驗證,跟「資料與標籤不符」
+    分開講),但 `passed` 一樣不成立:確定不對的會擋,沒辦法確定的不能反而通過。
     """
     gaps = list(base_gaps) + _label_gaps(ex["case_results"])
     if ex.get("timed_out"):
@@ -2121,7 +2131,8 @@ def gaps_and_passed(plan: dict, ex: dict, base_gaps=(),
         unrun = len(plan.get("cases") or []) - len(ex["case_results"])
         gaps.append(f"沙盒執行超過時間上限,{unrun} 個案例未執行(逾時)")
     effective = [r for r in ex["case_results"] if not r.get("dropped")]
-    return gaps, bool(effective) and not faults and not gaps
+    unverified = _unverified(ex["case_results"])
+    return gaps, bool(effective) and not faults and not gaps and not unverified
 
 
 # 執行驗證的三個階段。失敗或逾時要看得出是哪一個(#53 review 第 7 點):整段只算一個
@@ -2184,13 +2195,14 @@ async def run_spec_exec(cfg: Config, hub, mr: dict,
         if got:
             sql, executed_file = got, f.get("path", "")
 
-    unavailable = None
+    unavailable = note = None
     if spec_text is None:
         # getattr:呼叫端可能傳測試用的替身 cfg(沒有 dbt 欄位),視為未開啟
         lookup = await find_spec(
             hub, mr, by_path=(getattr(cfg, "dbt", None) or {}).get("enabled") is True)
         spec_code, spec_text = lookup
         unavailable = getattr(lookup, "unavailable", None)
+        note = getattr(lookup, "note", None)
 
     if not spec_text and unavailable:
         # **拿不到 ≠ 沒有**:環境出了問題,卻叫開發者去補一份其實可能已經存在的規格,
@@ -2207,15 +2219,22 @@ async def run_spec_exec(cfg: Config, hub, mr: dict,
                                       "處理後重新觸發審查。")]}
 
     if not spec_text:
-        detail = (f"MR 涉及規則 {spec_code},但找不到對應的規格檔 specs/{spec_code}.md。"
-                  if spec_code else "MR 中未找到規則碼(R-xxx),也無對應規格檔。")
+        if note:
+            # project 對應:原因寫清楚(不屬於任何 project、編號沒有規格、不只一份……),
+            # 處理方式是放對資料夾或補規格,不是補 R 編號
+            detail = f"{note}。"
+            fix = ("把 model 放在 models/<project 編號>/ 底下,並在規格「基本資料」的"
+                   "「序號 / 程式名稱」填同一個編號(見 docs/09)。")
+        else:
+            detail = (f"MR 涉及規則 {spec_code},但找不到對應的規格檔 specs/{spec_code}.md。"
+                      if spec_code else "MR 中未找到規則碼(R-xxx),也無對應規格檔。")
+            fix = "依 README「spec 怎麼寫」補上規格檔。"
         return {"passed": False, "spec_code": spec_code, "conditions": [],
                 "coverage_gaps": [], "case_results": [], "dropped_cases": [],
-                "no_spec": True,
+                "no_spec": True, **({"no_spec_reason": note} if note else {}),
                 "findings": [_finding(path, "major", "無規格可驗,無法執行驗證",
                                       detail + "執行驗證是合入的必要條件:請先補上核定規格"
-                                      "(specs/<規則碼>.md)再送審;本 MR 不得自動放行。",
-                                      "依 README「spec 怎麼寫」補上規格檔。")]}
+                                      "再送審;本 MR 不得自動放行。", fix)]}
     if not sql:
         return {"passed": False, "spec_code": spec_code, "conditions": [],
                 "coverage_gaps": [], "case_results": [], "dropped_cases": [],
@@ -2404,6 +2423,9 @@ async def run_spec_exec(cfg: Config, hub, mr: dict,
             findings.append(_finding(path, "major", "執行驗證失敗:實作與規格行為不符",
                                      f"規則 {spec_code} 在依規格生成的測資上行為不符:{detail}",
                                      "對照規格與上列案例修正邏輯(含/不含、時段、過濾、粒度)。"))
+    unverified_finding = _unverified_finding(path, spec_code, ex["case_results"])
+    if unverified_finding:
+        findings.append(unverified_finding)
     if coverage_gaps:
         findings.append(_finding(path, "info", "執行驗證覆蓋缺口",
                                  "以下條件未達 true/false 兩向覆蓋,該部分未經執行驗證:" +
@@ -2415,8 +2437,7 @@ async def run_spec_exec(cfg: Config, hub, mr: dict,
                                  f"執行驗證:{len(effective)} 個生成測試案例皆符合預期",
                                  f"測資由模型依規格 {spec_code} 產生,涵蓋每個條件成立與不成立"
                                  f"兩種情況,以及門檻邊界值;再於沙盒實際編譯執行。"
-                                 f"執行本身是確定性的,但測資與驗證出自模型,AI 可能有幻覺。"
-                                 + _unverified_note(ex["case_results"])))
+                                 f"執行本身是確定性的,但測資與驗證出自模型,AI 可能有幻覺。"))
     prog["stage"] = None        # 跑完了,沒有「卡在哪裡」這件事
     return {"passed": passed, "spec_code": spec_code, "engine": ex["engine"],
             "executed_file": executed_file,
