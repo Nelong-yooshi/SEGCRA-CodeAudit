@@ -26,10 +26,12 @@ default_profile: review
 # 細節見 docs/05-執行驗證spec_exec.md「關掉思考救不了大規則」。
 # 這個欄位留著是為了換端點/換模型時可能用得上,不是給現在調的。
 #
-# num_ctx 目前是無效設定:orchestrator/agent.py 呼叫模型時根本沒有把這個欄位送出去,
-# 只是紀錄在 profile 上供人參考,實際的 context 長度由模型端點那邊的設定決定。真正的防線
-# 是 agent.py 用回應的 usage.prompt_tokens 檢查有沒有比預期少很多——那才是「超過 context
-# 會被靜默截斷」的實際偵測手段,不是這裡的 num_ctx。
+# num_ctx 不會送給端點(實際的 context 長度由模型端點那邊的設定決定),但**用來判斷輸入有沒有
+# 被截掉**:每一次呼叫,agent.input_read 拿端點回報的讀入量(usage.prompt_tokens)比對——讀入量
+# 加上 max_output_tokens 超過 num_ctx,或讀到的遠少於送出的,就當成被截掉;端點沒回報讀入量或
+# 這裡沒寫 num_ctx,當成無法確認。兩種都不自動放行。所以**每個 profile 的 num_ctx 要跟端點的
+# 設定一致**:寫得比端點大,被截掉時判斷不出來;寫得比端點小,沒被截也會被當成被截掉。
+# 部署端端點的值放部署端自己的設定檔(SEGCRA_MODELS_CONFIG,見第 2 行);這份只寫開發用的值。
 profiles:
   review:                # 審查主力(tag 以 ollama registry 實際名稱為準)
     model: gemma4:31b

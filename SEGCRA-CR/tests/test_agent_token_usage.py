@@ -101,29 +101,56 @@ def test_單輪_最後一次與總量相同(monkeypatch):
     assert meta["completion_tokens_total"] == 80
 
 
-def test_端點回報讀到的遠少於估計_標成輸入被截斷(monkeypatch):
-    # 送出估計約 1000 tokens("x"*3000 → len/3),端點卻只讀到 50 → prompt 開頭被靜默截掉
+def test_端點回報讀到的遠少於送出的_標成被截掉(monkeypatch):
+    # 送出 3000 字元,端點卻只讀到 50 tokens(< 3000 ÷ 8)→ prompt 開頭被靜默截掉
     meta = _run_user(monkeypatch, "x" * 3000, [(50, 20, False)])
-    assert meta["input_truncated"] is True
+    assert meta["input_completeness"] == "truncated"
+    assert meta["input_detail"]["reason"] == agent.INPUT_TOO_FEW
 
 
-def test_讀到的量正常_不算輸入截斷(monkeypatch):
-    # 送出估計約 1000,端點讀到 1200(中文真實 token 常多於 len/3,正常現象)→ 不標
+def test_讀到的量正常_算讀完(monkeypatch):
     meta = _run_user(monkeypatch, "x" * 3000, [(1200, 20, False)])
-    assert meta["input_truncated"] is False
+    assert meta["input_completeness"] == "complete"
 
 
-def test_沒碰到截斷時是False不是缺鍵(monkeypatch):
-    # 跟 exhausted 一樣:False=跑完沒截斷,缺鍵=舊版程式,呼叫端要分得出來
-    meta = _run(monkeypatch, [(1200, 80, False)], use_tools=False)
-    assert meta["input_truncated"] is False
+# 送出的內容(字元數)與模擬 context 32768 的端點把超過的截掉後回報的讀入量
+# = min(偏高估計, 32768)。len/3 對中文低估一半以上,「少於估計的一半」的舊判斷兩列都標不出來。
+_CHINESE_SPEC = "規格條件:帳戶在執行窗內累計提領金額達門檻者通報。" * 1900 + "SELECT * FROM t WHERE x = 1;\n" * 120
+_PURE_SQL = "SELECT account_id, SUM(amount) FROM txn WHERE d >= @s GROUP BY account_id;\n" * 2045
+
+
+@pytest.mark.parametrize("user", [_CHINESE_SPEC, _PURE_SQL], ids=["中文規格為主", "純 SQL"])
+def test_端點把超過上限的截掉時標成被截掉(monkeypatch, user):
+    from orchestrator.config import estimate_tokens_upper
+    reported = min(estimate_tokens_upper("sys" + user), 32768)
+    meta = _run_user(monkeypatch, user, [(reported, 20, False)])
+    assert meta["input_completeness"] == "truncated", (len(user), reported, meta.get("input_detail"))
+    assert meta["input_detail"]["num_ctx"] == 32768
+
+
+def test_端點沒回報讀入量_無法確認(monkeypatch):
+    """不知道有沒有讀完,不能站在「讀完了」那邊。"""
+    meta = _run_user(monkeypatch, "x" * 3000, [(None, 20, False)])
+    assert meta["input_completeness"] == "unknown"
+    assert meta["input_detail"]["reason"] == agent.INPUT_NO_USAGE
+
+
+def test_不知道_num_ctx_時無法確認():
+    assert agent.input_read(100, 300, SimpleNamespace(num_ctx=None, max_output_tokens=10)) == \
+        ("unknown", agent.INPUT_NO_LIMIT)
+
+
+def test_meta_沒有判斷結果時是無法確認():
+    """沒經過 run_agent 的判斷(或端點一輪都沒回)不能當成讀完了。"""
+    assert agent.input_completeness({}) == "unknown"
+    assert agent.input_completeness({"input_completeness": "complete"}) == "complete"
 
 
 def test_任何一輪被截就sticky_最後一輪讀全了也不翻回(monkeypatch):
-    # 第一輪 prompt 開頭被截(50 ≪ 估計),模型已帶著被截的脈絡呼叫工具;最後一輪讀全了
-    # 也救不回來——input_truncated 要維持 True
+    # 第一輪 prompt 開頭被截(50 ≪ 送出),模型已帶著被截的脈絡呼叫工具;最後一輪讀全了
+    # 也救不回來,要維持被截掉;數字記最差的那一輪
     meta = _run_user(monkeypatch, "x" * 3000, [(50, 20, True), (9000, 40, False)], use_tools=True)
-    assert meta["input_truncated"] is True
+    assert meta["input_completeness"] == "truncated" and meta["input_detail"]["round"] == 1
 
 
 def test_有工具呼叫時總量是每一輪的加總(monkeypatch):

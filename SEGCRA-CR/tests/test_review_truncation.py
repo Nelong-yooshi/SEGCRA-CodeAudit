@@ -124,15 +124,21 @@ def _others(report):
     return [f for f in report["findings"] if f.get("title") != TITLE]
 
 
-STOP = {"finish_reason": "stop", "completion_tokens": 500}
-LENGTH = {"finish_reason": "length", "completion_tokens": LIMIT}
+# 端點回報讀完了輸入(run_agent 依讀入量判斷後記下的);這幾個測試看的是輸出那一側
+READ = {"input_completeness": "complete"}
+STOP = {"finish_reason": "stop", "completion_tokens": 500, **READ}
+LENGTH = {"finish_reason": "length", "completion_tokens": LIMIT, **READ}
 # run_agent 沒有回填讀入量、總量與「沒回報用量的輪數」時,這四個欄位是 None
 NO_USAGE = {"prompt_tokens": None, "prompt_tokens_total": None,
             "completion_tokens_total": None, "rounds_without_usage": None}
 # 模型呼叫沒有失敗時,failed 是 None
 NOT_FAILED = {"failed": None}
-# 端點沒有截掉輸入開頭時,input_truncated 是 False
-INPUT_WHOLE = {"input_truncated": False}
+# 輸入讀完了時,input_completeness 是 complete、input_detail 沒有紀錄(STOP/LENGTH 沒帶)
+INPUT_WHOLE = {"input_completeness": "complete", "input_detail": None}
+# 每一份 _output_meta 都有的基本欄位:之後再加鍵只改這一處
+BASE = {**NO_USAGE, **NOT_FAILED, **INPUT_WHOLE}
+# 端點什麼都沒回報(沒有讀入量)時,輸入是無法確認
+BASE_UNREAD = {**NO_USAGE, **NOT_FAILED, "input_completeness": "unknown", "input_detail": None}
 
 
 # ─────────────────── 對照組:沒有截斷時行為不變 ───────────────────
@@ -151,7 +157,7 @@ def test_沒有截斷時不補任何東西而且照常自動放行(review):
     assert report["_output_meta"] == {"finish_reason": "stop", "completion_tokens": 500,
                                       "max_output_tokens": LIMIT, "truncated": False,
                                       "completeness": "complete", "exhausted": False,
-                                      **NO_USAGE, **NOT_FAILED, **INPUT_WHOLE}
+                                      **BASE}
 
 
 def test_端點什麼都沒回報時當成無法確認並交人工(review):
@@ -164,12 +170,13 @@ def test_端點什麼都沒回報時當成無法確認並交人工(review):
     assert report["_output_meta"] == {"finish_reason": None, "completion_tokens": None,
                                       "max_output_tokens": LIMIT, "truncated": False,
                                       "completeness": "unknown", "exhausted": False,
-                                      **NO_USAGE, **NOT_FAILED, **INPUT_WHOLE}
+                                      **BASE_UNREAD}
 
 
 def test_完整時不補且自動放行(review):
     """乾淨結束(stop)且用量沒到頂 = 完整 → 不補、照常自動放行。"""
-    report, _, _ = review(CLEAN_REPORT, {"finish_reason": "stop", "completion_tokens": LIMIT - 1})
+    report, _, _ = review(CLEAN_REPORT, {"finish_reason": "stop", "completion_tokens": LIMIT - 1,
+                                         **READ})
     assert _cut_findings(report) == [] and _unknown_findings(report) == []
     assert report["decision"] == "auto_approved"
 
@@ -213,7 +220,7 @@ def test_截斷時補一條_major_並擋下自動放行(review):
     assert report["_output_meta"] == {"finish_reason": "length", "completion_tokens": LIMIT,
                                       "max_output_tokens": LIMIT, "truncated": True,
                                       "completeness": "truncated", "exhausted": False,
-                                      **NO_USAGE, **NOT_FAILED, **INPUT_WHOLE}
+                                      **BASE}
 
 
 def test_加這一步不會改到其他_finding(review):
@@ -411,7 +418,7 @@ def test_稽核紀錄照端點回報的記_結束原因截到固定長度():
     assert record == {"finish_reason": "eos", "completion_tokens": 500,
                       "max_output_tokens": LIMIT, "truncated": False,
                       "completeness": "unknown", "exhausted": False,
-                      **NO_USAGE, **NOT_FAILED, **INPUT_WHOLE}
+                      **BASE_UNREAD}
     long = pipeline._output_meta_record({"finish_reason": "x" * 1000}, LIMIT)["finish_reason"]
     assert long == "x" * pipeline._FINISH_REASON_MAX
     json.dumps(record)      # 一定能序列化(評測會把整份報告寫成檔)

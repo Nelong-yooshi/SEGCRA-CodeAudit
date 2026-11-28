@@ -302,10 +302,17 @@ def test_送出後依讀入量判斷有沒有被截掉(meta, expected):
     assert cr.unread_reason(meta, _Profile(), "x" * 80) == expected
 
 
-def test_不知道上下文上限時當成可能被截掉():
+def test_不知道上下文上限時無法確認_當成沒看完():
+    """跟其他呼叫模型的地方同一份判斷(agent.input_read):不知道上限是無法確認,比照沒看完。"""
     class Broken:
         num_ctx, max_output_tokens = None, 896
-    assert cr.unread_reason({"prompt_tokens": 10}, Broken(), "x") == cr.UNREAD_NEAR_LIMIT
+    assert cr.unread_reason({"prompt_tokens": 10}, Broken(), "x") == cr.UNREAD_NO_LIMIT
+
+
+def test_冷讀與其他呼叫用同一份輸入判斷():
+    from orchestrator import agent
+    assert cr.input_read is agent.input_read
+    assert cr.MIN_PROMPT_TOKENS_DIVISOR == agent.MIN_PROMPT_TOKENS_DIVISOR
 
 
 # ─────────────────── 一次冷讀 ───────────────────

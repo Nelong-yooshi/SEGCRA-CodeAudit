@@ -8,7 +8,7 @@ import time
 
 from openai import AsyncOpenAI
 
-from .config import Config, ModelProfile, env_bool, env_seconds, estimate_tokens
+from .config import Config, ModelProfile, env_bool, env_seconds, estimate_tokens, estimate_tokens_upper
 from .error_text import error_label
 from .tool_hub import ToolHub
 
@@ -106,6 +106,71 @@ def output_completeness(meta: dict, max_output_tokens: int) -> str:
     if finish == "stop":
         return "complete"
     return "unknown"
+
+
+# ── 輸入有沒有讀完(端點靜默截掉 prompt 開頭)──────────────────────────────────────
+# 超過 context 上限時,端點可能不報錯,只默默截掉 prompt 開頭再生成(HTTP 200)。每一次呼叫都用
+# 端點回報的讀入量(usage.prompt_tokens)判斷,結果分三種,跟輸出的 output_completeness 一樣:
+#   "complete" 讀完了;"truncated" 被截掉;"unknown" 無法確認(端點沒回報讀入量、不知道 num_ctx)。
+# **無法確認比照被截掉處理**:沒有依據說它讀完了,就不能當它讀完了。主審查、冷讀、測資生成、
+# 仲裁、知識起草、裸模型對照組都用這一份(見 call_incomplete)。
+INPUT_NO_USAGE = "端點沒有回報讀入量,無法確認輸入有讀完"
+INPUT_NO_LIMIT = "不知道端點的上下文上限(num_ctx),無法確認輸入有讀完"
+INPUT_NEAR_LIMIT = "讀入量加上輸出上限超過上下文,前面的內容可能被端點截掉"
+INPUT_TOO_FEW = "端點讀到的比送出的內容少很多,前面的內容可能被端點截掉"
+# 讀到的 token 少於送出字元數 ÷ 這個值,就當成被截掉。一個 token 最多約 4 個英文字元、中文一字
+# 約一個 token;÷8 是寬鬆的下限:正常讀完一定超過它,只有真的少了一大截才會低於它。
+# (len/3 的估計對中文低估一半以上,拿「少於估計的一半」判斷時中文要被截掉七成才標得出來。)
+MIN_PROMPT_TOKENS_DIVISOR = 8
+_INPUT_RANK = {"complete": 0, "unknown": 1, "truncated": 2}
+
+
+def _is_count(value) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
+
+def input_read(prompt_tokens, sent_chars: int, profile) -> tuple[str, str | None]:
+    """一次呼叫的輸入有沒有讀完:(三種結果之一, 原因)。讀完了原因是 None。
+
+    - 端點沒回報讀入量 → 無法確認;
+    - 不知道 num_ctx 或輸出上限 → 無法確認;
+    - 讀入量加上輸出上限超過 num_ctx → 被截掉(端點要留輸出的空間,讀入量已經到頂);
+    - 讀到的少於送出字元數 ÷ MIN_PROMPT_TOKENS_DIVISOR → 被截掉。
+    """
+    if not _is_count(prompt_tokens):
+        return "unknown", INPUT_NO_USAGE
+    num_ctx = getattr(profile, "num_ctx", None)
+    max_out = getattr(profile, "max_output_tokens", None)
+    if not (_is_count(num_ctx) and _is_count(max_out)):
+        return "unknown", INPUT_NO_LIMIT
+    if prompt_tokens + max_out > num_ctx:
+        return "truncated", INPUT_NEAR_LIMIT
+    if prompt_tokens < sent_chars // MIN_PROMPT_TOKENS_DIVISOR:
+        return "truncated", INPUT_TOO_FEW
+    return "complete", None
+
+
+def input_completeness(meta: dict) -> str:
+    """run_agent 回填的 meta:整次呼叫(所有輪次裡最差的一輪)的輸入讀完了沒有。
+
+    meta 裡沒有這個結果(沒經過 run_agent 的判斷、端點一輪都沒回)時是 "unknown"。"""
+    got = meta.get("input_completeness")
+    return got if got in _INPUT_RANK else "unknown"
+
+
+def _record_input(meta: dict, round_no: int, prompt_tokens, sent_chars: int,
+                  estimated: int, profile) -> None:
+    """記下這一輪的判斷;只往差的方向改(sticky):任何一輪讀到被截的 prompt,後面幾輪接著用
+    被截的脈絡推理、呼叫工具,最後一輪就算讀全了也救不回來。原因與數字記最差的那一輪。"""
+    state, reason = input_read(prompt_tokens, sent_chars, profile)
+    before = meta.get("input_completeness")
+    if before in _INPUT_RANK and _INPUT_RANK[state] <= _INPUT_RANK[before]:
+        return
+    meta["input_completeness"] = state
+    meta["input_detail"] = {
+        "round": round_no, "prompt_tokens": prompt_tokens if _is_count(prompt_tokens) else None,
+        "estimated_tokens": estimated, "sent_chars": sent_chars,
+        "num_ctx": getattr(profile, "num_ctx", None), "reason": reason}
 
 
 def output_truncated(meta: dict, max_output_tokens: int) -> bool:
@@ -249,8 +314,6 @@ async def _run_agent(client, cfg: Config, profile: ModelProfile, system: str, us
         # 一開始就寫 False:呼叫端用 meta.get("exhausted") 時,「沒有這個 key」
         # (舊版程式)與「跑完沒用光輪次」要分得出來。
         meta["exhausted"] = False
-        # input_truncated 同理:「沒這個 key」=舊版,False=跑完沒碰到輸入被截斷。
-        meta["input_truncated"] = False
     for i in range(MAX_ITERATIONS):
         dump_path = _dump(profile.model, messages, i)
         # 每一輪都重算:這一環節剩下的時間越來越少(見 request_timeout)。用戶端的 timeout
@@ -270,20 +333,15 @@ async def _run_agent(client, cfg: Config, profile: ModelProfile, system: str, us
         msg = resp.choices[0].message
         usage = getattr(resp, "usage", None)
         prompt_tokens = getattr(usage, "prompt_tokens", None) if usage else None
-        if prompt_tokens is not None:
-            sent_estimate = sum(estimate_tokens(m.get("content") or "") for m in messages)
-            # 超過 context 上限時,端點可能不會報錯,只會默默截掉 prompt 開頭再繼續生成
-            # (HTTP 200、無錯誤訊息)。用回應回報的 prompt_tokens 跟我們估計送出的量比對,
-            # 差距過大就代表這次生成很可能讀到被截斷的 prompt,結果不可信。
-            if prompt_tokens < sent_estimate * 0.5:
-                print(f"[agent] 警告:估計送出 prompt ≈{sent_estimate} tokens,"
-                      f"但端點回報只讀到 {prompt_tokens} tokens——context 可能被靜默截斷,"
-                      f"這次生成結果可能不可信。")
-                if meta is not None:
-                    # sticky:任何一輪讀到被截斷的 prompt,這次審查就污染了——後面幾輪
-                    # 接著用被截的脈絡推理、呼叫工具,最後一輪就算讀全了也救不回來。
-                    # 只設 True、不翻回 False,呼叫端據此交人工(見 pipeline.enforce_truncation)。
-                    meta["input_truncated"] = True
+        # 輸入有沒有讀完:每一輪都判斷(有工具呼叫時,每一輪端點都把整串對話重讀一遍)
+        sent_chars = sum(len(m.get("content") or "") for m in messages)
+        estimated = sum(estimate_tokens_upper(m.get("content") or "") for m in messages)
+        state, reason = input_read(prompt_tokens, sent_chars, profile)
+        if state != "complete":
+            print(f"[agent] 警告:第 {i + 1} 輪{reason}(端點回報讀入 {prompt_tokens} tokens,"
+                  f"送出約 {estimated} tokens、{sent_chars} 字元,num_ctx {getattr(profile, 'num_ctx', None)})")
+        if meta is not None:
+            _record_input(meta, i + 1, prompt_tokens, sent_chars, estimated, profile)
         completion = getattr(usage, "completion_tokens", None) if usage else None
         if meta is not None:
             # 每一輪都覆寫:呼叫端關心的是**最後一次**回應有沒有被截斷,

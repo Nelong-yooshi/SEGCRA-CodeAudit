@@ -96,6 +96,7 @@ def review(monkeypatch, tmp_path):
             seen["user"] = user
             if kw.get("meta") is not None:      # 模擬正常端點:乾淨結束
                 kw["meta"]["finish_reason"] = "stop"
+                kw["meta"]["input_completeness"] = "complete"   # 端點回報讀完了
             return json.dumps(model_report or MODEL_REPORT, ensure_ascii=False)
 
         monkeypatch.setattr(pipeline, "run_agent", fake_run_agent)
