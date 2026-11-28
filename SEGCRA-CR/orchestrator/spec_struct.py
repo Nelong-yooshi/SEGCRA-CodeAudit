@@ -1219,3 +1219,5 @@ class StructResult:
     gaps: list = field(default_factory=list)
     reason: str | None = None
     timed_out: bool = False
+    # 剩的時間不夠、抽結構的請求沒有送出:退回原本的做法也一樣送不出去(呼叫端據此不退)
+    no_time: bool = False

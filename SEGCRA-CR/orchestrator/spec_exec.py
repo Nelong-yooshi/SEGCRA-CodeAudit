@@ -987,7 +987,8 @@ async def _structure_plan(cfg: Config, spec_code: str, spec_text: str,
                               use_tools=False, verbose=False, meta=meta)
     except Exception as e:      # noqa: BLE001 — 模型呼叫失敗:改用原本的做法,原因只記類型
         return spec_struct.StructResult(reason=f"抽結構的模型呼叫失敗({error_label(e)})",
-                                        timed_out=is_timeout(e))
+                                        timed_out=is_timeout(e),
+                                        no_time=isinstance(e, LlmNoTimeLeft))
     if output_completeness(meta, profile.max_output_tokens) != "complete":
         return spec_struct.StructResult(reason="抽結構的模型輸出被截斷或無法確認完整")
     ir = extract_json(raw)
@@ -1030,6 +1031,12 @@ async def generate_cases(cfg: Config, spec_code: str, spec_text: str,
         st = await _structure_plan(cfg, spec_code, spec_text, profile)
         if st.plan is not None:
             return st.plan, st.gaps, []
+        if st.no_time:
+            # 剩的時間不夠、沒有送出:退回原本的做法也一樣送不出去。記成這一環節沒跑完
+            # (run_spec_exec 據 timed_out 補帶 stage 的 finding),不退。請求逾時(時間還夠)
+            # 照樣退回原本的做法,由它的重試處理。
+            return ({"schema_ddl": [], "conditions": [], "cases": [], "timed_out": True,
+                     "call_failed": False, "structure_skipped": st.reason}, [st.reason], [])
         skipped = st.reason
     plan, gaps, dropped = await _generate_cases_model(cfg, spec_code, spec_text, profile_name,
                                                       max_attempts, seed_plan)

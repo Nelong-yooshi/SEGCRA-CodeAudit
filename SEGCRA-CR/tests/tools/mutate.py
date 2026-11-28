@@ -5241,13 +5241,9 @@ MUTANTS.update({
     # 沒有條件可比時若照樣下標籤結論,label_ok 會是 True——「標籤驗過了」的假訊號。
     # 工具輪次用光時回傳的是最後一則工具結果(不是報告),而端點回 finish_reason="stop"
     # ——呼叫端只能靠這個標記知道。少了它,工具結果會被當成審查報告收下(#26 第 1 點)。
-    "執行:沒有條件可比也下標籤結論": (S,
-        "    conds = plan.get(\"conditions\") or []" + NL
-        + "    if not conds:" + NL
-        + "        return",
-        "    conds = plan.get(\"conditions\") or []" + NL
-        + "    if False:" + NL
-        + "        return"),
+    '執行:沒有條件可比也下標籤結論': ('spec_exec.py',
+        '    conds = plan.get("conditions") or []\n    if not conds or plan.get("generation") == spec_struct.GENERATION_STRUCTURE:\n        return',
+        '    conds = plan.get("conditions") or []\n    if plan.get("generation") == spec_struct.GENERATION_STRUCTURE:\n        return'),
     # 標籤檢查沒跑成時,整個案例的標籤就靜靜地沒被驗,報告上跟「驗過沒問題」一樣
     # (#47 review 的建議)。判斷式多包一層子查詢之後,帶 ORDER BY 或回多欄的會從
     # 「能算」變成「算不出來」,那種退化不該默默發生。
@@ -7792,6 +7788,77 @@ MUTANTS.update({
  "判例:紀錄不寫掃描出錯": ("pipeline.py",
      '    if errors:' + NL + '        # 壞的是掃描',
      '    if False:' + NL + '        # 壞的是掃描'),
+})
+
+
+# ---- #56 結構路徑:模型只抽結構,資料與預期值由程式產生(spec_struct)
+MUTANTS.update({
+ '結構:不做一致性檢查(抄錯門檻也收)': ("spec_struct.py",
+     '    return p + consistency(j, spec_text)',
+     '    return p'),
+ '結構:數字比對一律算有': ("spec_struct.py",
+     '            if D(m.group(0).replace(",", "")) == value:\n                return True',
+     '            if True:\n                return True'),
+ '結構:代碼不比對原文': ("spec_struct.py",
+     '        if code not in text:',
+     '        if False:'),
+ '結構:欄位順序不檢查': ("spec_struct.py",
+     '    if list(j["cols"]) != list(cols):',
+     '    if False:'),
+ '結構:沒有的欄位也收': ("spec_struct.py",
+     '            if col not in cols:\n                p.append(f"類別 {name} 用到資料表定義沒有的欄位 {col}")',
+     '            if False:\n                p.append(f"類別 {name} 用到資料表定義沒有的欄位 {col}")'),
+ '結構:區間上下限顛倒也收': ("spec_struct.py",
+     "            elif c[1] == \"between\" and (len(c) != 4 or D(c[2]) > D(c[3])):",
+     "            elif c[1] == \"between\" and len(c) != 4:"),
+ '評估:時間窗終點也算(半開區間變閉區間)': ("spec_struct.py",
+     '        hi = v <= e if mode == "incl_end" else v < e',
+     '        hi = v <= e'),
+ '評估:大於當成大於等於': ("spec_struct.py",
+     '        return v is not None and (D(v) >= D(arg) if flip else D(v) > D(arg))',
+     '        return v is not None and D(v) >= D(arg)'),
+ '評估:NULL 不等於也被排除': ("spec_struct.py",
+     '        if v is None:\n            return (cls, i) not in pert.get("null_strict", ())\n        return v != arg',
+     '        if v is None:\n            return False\n        return v != arg'),
+ '評估:比例分母為 0 時不是 0': ("spec_struct.py",
+     '            if den == 0:\n                m[name] = Decimal(0)',
+     '            if den == 0:\n                m[name] = Decimal(999)'),
+ '評估:排除名單不比對': ("spec_struct.py",
+     '        if ej and off is not None and any(',
+     '        if False and any('),
+ '評估:不同帳號合在一起算': ("spec_struct.py",
+     "        groups.setdefault((day, r[acct_col]) + tuple(r[c] for c in gcols if c != acct_col), []).append(r)",
+     "        groups.setdefault((day,), []).append(r)"),
+ '產生:種子不看規格內容': ("spec_struct.py",
+     '    return int(hashlib.sha256((spec_text or "").encode("utf-8")).hexdigest()[:8], 16)',
+     '    return 42'),
+ '產生:不標生成方式': ("spec_struct.py",
+     '            "generation": GENERATION_STRUCTURE, "structure": describe(ir)}',
+     '            "structure": describe(ir)}'),
+ '接線:結構路徑不檢查結構': ("spec_exec.py",
+     '    problems = spec_struct.validate(ir, spec_text)',
+     '    problems = []'),
+ '接線:結構路徑不看輸出完不完整': ("spec_exec.py",
+     '    if output_completeness(meta, profile.max_output_tokens) != "complete":\n        return spec_struct.StructResult(reason="抽結構的模型輸出被截斷或無法確認完整")',
+     '    if False:\n        return spec_struct.StructResult(reason="抽結構的模型輸出被截斷或無法確認完整")'),
+ '接線:放不進也照用': ("spec_exec.py",
+     '    if ir.get("supported") is not True:',
+     '    if ir.get("supported") is False and False:'),
+ '接線:剩的時間不夠也退回原本的做法(再撞一次)': ("spec_exec.py",
+     '        if st.no_time:',
+     '        if False:'),
+ '接線:退回時不記原因': ("spec_exec.py",
+     '    if skipped:\n        plan = {**plan, "structure_skipped": skipped}',
+     '    if False:\n        plan = {**plan, "structure_skipped": skipped}'),
+ '接線:接著補缺時也走結構路徑': ("spec_exec.py",
+     '    if seed_plan is None:\n        st = await _structure_plan(',
+     '    if True:\n        st = await _structure_plan('),
+ '接線:結構路徑的案例照樣下標籤結論': ("spec_exec.py",
+     '    if not conds or plan.get("generation") == spec_struct.GENERATION_STRUCTURE:\n        return',
+     '    if not conds:\n        return'),
+ '接線:結構路徑的案例照樣做標籤檢查': ("spec_exec.py",
+     '                if plan.get("generation") == spec_struct.GENERATION_STRUCTURE:\n                    # 結構路徑',
+     '                if False:\n                    # 結構路徑'),
 })
 
 if __name__ == "__main__":

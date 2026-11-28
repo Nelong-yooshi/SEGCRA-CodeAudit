@@ -1,0 +1,393 @@
+"""#56 結構路徑:模型只把規格填成結構,資料與預期值由程式產生(orchestrator/spec_struct.py)。
+
+不呼叫真的模型、不連資料庫。結構用 spec_struct 裡手寫的兩份範例(R-140、RETAIL_M1_EVAL),
+規格原文讀 specs/ 裡的同名檔。
+"""
+import asyncio
+import copy
+import datetime as dt
+import json
+from decimal import Decimal
+
+import pytest
+
+from orchestrator import spec_exec, spec_struct
+from orchestrator.config import PKG_ROOT
+from orchestrator.spec_struct import EXAMPLE_R140, EXAMPLE_RM1
+
+R140_SPEC = (PKG_ROOT / "specs" / "R-140.md").read_text(encoding="utf-8")
+RM1_SPEC = (PKG_ROOT / "specs" / "RETAIL_M1_EVAL.md").read_text(encoding="utf-8")
+
+
+def _r140(**override):
+    j = copy.deepcopy(EXAMPLE_R140)
+    j.update(override)
+    return j
+
+
+# ─────────────────── 1. 結構檢查(validate)與一致性檢查(consistency) ───────────────────
+
+@pytest.mark.parametrize("ir,spec", [(EXAMPLE_R140, R140_SPEC), (EXAMPLE_RM1, RM1_SPEC)],
+                         ids=["R-140", "RETAIL_M1_EVAL"])
+def test_手寫的兩份範例對真的規格檢查得過(ir, spec):
+    """範例同時是給模型看的 few-shot:它們自己檢查不過的話,模型照抄也一定不過。"""
+    assert spec_struct.validate(copy.deepcopy(ir), spec) == []
+
+
+def test_不是物件或缺欄位時說出缺什麼():
+    assert spec_struct.validate([], R140_SPEC) == ["結構不是 JSON 物件"]
+    j = _r140()
+    del j["branches"], j["window"]
+    assert set(spec_struct.validate(j, R140_SPEC)) == {"缺少 window", "缺少 branches"}
+
+
+@pytest.mark.parametrize("change,needle", [
+    (lambda j: j.update(table="other"), "要是 ddl 的第一張表"),
+    (lambda j: j.update(cols=list(reversed(j["cols"]))), "cols 跟資料表定義的欄位"),
+    (lambda j: j.update(window={"kind": "halfopen", "col": "no_such"}), "window"),
+    (lambda j: j["classes"]["cashin"].append(["no_such", "eq", "Y"]), "沒有的欄位 no_such"),
+    (lambda j: j["classes"]["cashin"].append(["amount", "like", "x"]), "運算 like 不支援"),
+    (lambda j: j["classes"]["cashin"].append(["op_code", "in", []]), "in 要給清單"),
+    (lambda j: j["classes"]["cashin"].append(["amount", "gt", "很多"]), "gt 要給數字"),
+    (lambda j: j["metrics"].update(bad=["sum", "no_class"]), "引用的類別不存在"),
+    (lambda j: j["metrics"].update(r=["ratio", "total", "nope"]), "引用的指標不存在"),
+    (lambda j: j["metrics"].update(eod=["last"]), "balance_col"),
+    (lambda j: j["branches"].append({"id": "2", "conds": [["nope", "ge", 1]]}), "分支 2 的條件"),
+    (lambda j: j["branches"].append({"id": "3", "conds": [["total", "between", 9, 1]]}), "上下限不對"),
+    (lambda j: j.update(earlyjob={"table": "nope", "offset_days": -1}), "earlyjob"),
+], ids=["主表", "欄位順序", "時間窗", "沒有的欄位", "運算", "空清單", "非數字", "類別引用",
+        "指標引用", "last", "分支指標", "區間", "排除名單"])
+def test_結構對不上資料表定義時說出哪裡不對(change, needle):
+    j = _r140()
+    change(j)
+    problems = spec_struct.validate(j, R140_SPEC)
+    assert any(needle in p for p in problems), problems
+
+
+def test_門檻數字不在規格原文時抓得到_抄錯數字():
+    j = _r140()
+    j["branches"][0]["conds"][0] = ["total", "ge", 500001]
+    assert spec_struct.validate(j, R140_SPEC) == ["結構裡的數字 500001 在規格原文找不到"]
+
+
+def test_代碼不在規格原文時抓得到_多抽或抄錯代碼():
+    j = _r140()
+    j["classes"]["cashin"][0] = ["op_code", "in", ["OP01", "OP02", "OP99"]]
+    assert spec_struct.validate(j, R140_SPEC) == ["結構裡的值 'OP99' 在規格原文找不到"]
+
+
+@pytest.mark.parametrize("value,text,found", [
+    ("500000", "達 500,000 元", True),
+    ("0.6", "比例 0.60 以上", True),
+    ("0.60", "比例 0.6 以上", True),
+    ("1000", "超過 10,000 元", False),
+    ("50000", "500,000", False),
+])
+def test_規格原文的數字比對(value, text, found):
+    assert spec_struct._number_in_text(Decimal(value), text) is found
+
+
+# ─────────────────── 2. 評估器:預期值由程式照結構算 ───────────────────
+
+R140 = spec_struct.norm_ir(copy.deepcopy(EXAMPLE_R140))
+T0 = dt.datetime(2026, 6, 1, 10, 0, 0)
+
+
+def _row(amount, *, acct=1, t=T0, op="OP01", cash="Y", rev=None, ch=None):
+    return {"account_id": acct, "tx_time": t, "op_code": op, "amount": Decimal(str(amount)),
+            "cash_flag": cash, "rev_flag": rev, "channel_name": ch}
+
+
+def _hit(rows, ir=R140):
+    return spec_struct.evaluate(ir, {"rows": rows, "ej": []})[0]
+
+
+@pytest.mark.parametrize("amounts,hit", [
+    ([250000, 250000], True),               # 恰 500,000 → 達(含)以上
+    ([250000, 249999.99], False),           # 差一分
+    ([499000, 1000], False),                # 恰 1,000 不列計(> 1000)
+    ([499000, 1000.01], True),
+], ids=["恰門檻", "差一分", "恰1000不列計", "1000.01列計"])
+def test_門檻與排除的邊界(amounts, hit):
+    assert _hit([_row(a) for a in amounts]) is hit
+
+
+@pytest.mark.parametrize("kw,counted", [
+    ({"rev": None}, True), ({"rev": "N"}, True), ({"rev": "Y"}, False),
+    ({"ch": None}, True), ({"ch": "ATM"}, True), ({"ch": "PROMO"}, False),
+    ({"cash": "N"}, False), ({"op": "OP21"}, False),
+], ids=["rev NULL 列計", "rev N", "rev Y 排除", "通路 NULL 列計", "ATM", "PROMO 排除",
+        "非現金", "出帳代碼"])
+def test_NULL語意與排除條件(kw, counted):
+    assert _hit([_row(499999), _row(1001, **kw)]) is counted
+
+
+@pytest.mark.parametrize("t,counted", [
+    (dt.datetime(2026, 6, 1, 0, 0, 0), True),        # 窗起點(含)
+    (dt.datetime(2026, 6, 1, 23, 59, 59), True),
+    (dt.datetime(2026, 6, 2, 0, 0, 0), False),       # 窗終點(不含)
+    (dt.datetime(2026, 5, 31, 23, 59, 59), False),
+], ids=["起點含", "當天最後一秒", "終點不含", "前一天"])
+def test_時間窗是半開區間(t, counted):
+    assert _hit([_row(499999), _row(1001, t=t)]) is counted
+
+
+def test_不同帳號各自彙總():
+    assert _hit([_row(250000, acct=1), _row(250000, acct=2)]) is False
+
+
+RM1 = spec_struct.norm_ir(copy.deepcopy(EXAMPLE_RM1))
+
+
+def test_比例的分母為0時是0():
+    m = spec_struct.metrics(RM1, [{"table_date": spec_struct.DAY, "posted_date": spec_struct.DAY,
+                                    "txn_time": T0, "account_id": "A1", "op_code": "OP21",
+                                    "direction_flag": "1", "amount": Decimal("5000"),
+                                    "balance_after": Decimal("10")}])
+    assert m["inbound_amt"] == 0 and m["io_ratio"] == 0
+
+
+def test_排除名單比對前一日():
+    """RETAIL_M1_EVAL:前一日在排除名單上的帳號,命中也不通報;名單上是別天的不算。"""
+    g, cases, _ = spec_struct.generate(RM1, spec_struct.seed_for(RM1_SPEC))
+    hit = next(c for _, c in cases if spec_struct.evaluate(RM1, {**c, "ej": []})[0])
+    acct = hit["rows"][0]["account_id"]
+    prev = {"account_id": acct, "table_date": spec_struct.DAY - dt.timedelta(days=1)}
+    other = {"account_id": acct, "table_date": spec_struct.DAY - dt.timedelta(days=2)}
+    assert spec_struct.evaluate(RM1, {**hit, "ej": [prev]})[0] is False
+    assert spec_struct.evaluate(RM1, {**hit, "ej": [other]})[0] is True
+
+
+# ─────────────────── 3. 產生器與測資計畫 ───────────────────
+
+@pytest.mark.parametrize("ir,spec", [(EXAMPLE_R140, R140_SPEC), (EXAMPLE_RM1, RM1_SPEC)],
+                         ids=["R-140", "RETAIL_M1_EVAL"])
+def test_測資計畫的形狀(ir, spec):
+    plan, gaps = spec_struct.build_plan(spec_struct.norm_ir(copy.deepcopy(ir)), spec)
+    assert plan["generation"] == spec_struct.GENERATION_STRUCTURE
+    assert plan["schema_ddl"] == ir["ddl"] and plan["structure"]
+    assert {c["direction"] for c in plan["cases"]} == {"true", "false"}, "兩個方向都要有"
+    assert all(c["expect_flagged"] == (c["direction"] == "true") for c in plan["cases"])
+    assert [c["id"] for c in plan["conditions"]] == [f"B{b['id']}" for b in ir["branches"]]
+    assert all(g.startswith("結構路徑找不到能讓結果翻轉的案例") for g in gaps)
+
+
+@pytest.mark.parametrize("ir,spec", [(EXAMPLE_R140, R140_SPEC), (EXAMPLE_RM1, RM1_SPEC)],
+                         ids=["R-140", "RETAIL_M1_EVAL"])
+def test_產生的資料灌得進資料表定義(ir, spec):
+    plan, _ = spec_struct.build_plan(spec_struct.norm_ir(copy.deepcopy(ir)), spec)
+    cols = spec_exec._ddl_columns(plan["schema_ddl"])
+    bad = [(c["case_id"], spec_exec._rows_fit_ddl(c["rows"], cols)) for c in plan["cases"]
+           if spec_exec._rows_fit_ddl(c["rows"], cols)]
+    assert bad == []
+
+
+def test_同一份規格每次產生同一份測資_規格變了就不同():
+    ir = lambda: spec_struct.norm_ir(copy.deepcopy(EXAMPLE_R140))   # noqa: E731
+    a, _ = spec_struct.build_plan(ir(), R140_SPEC)
+    b, _ = spec_struct.build_plan(ir(), R140_SPEC)
+    assert json.dumps(a, ensure_ascii=False) == json.dumps(b, ensure_ascii=False)
+    assert spec_struct.seed_for(R140_SPEC) != spec_struct.seed_for(R140_SPEC + " ")
+
+
+def test_預期值是照結構算的_不是產生器自己說的():
+    """每個案例的 expect_flagged 都要等於評估器的結果(build_plan 不另外記一份)。"""
+    g, cases, _ = spec_struct.generate(R140, spec_struct.seed_for(R140_SPEC))
+    plan, _ = spec_struct.build_plan(spec_struct.norm_ir(copy.deepcopy(EXAMPLE_R140)), R140_SPEC)
+    assert [c["expect_flagged"] for c in plan["cases"]] == \
+        [spec_struct.evaluate(R140, c)[0] for _, c in cases]
+
+
+def test_每一支分支都有命中的案例():
+    plan, _ = spec_struct.build_plan(RM1, RM1_SPEC)
+    hit_labels = " ".join(c["note"] for c in plan["cases"] if c["expect_flagged"])
+    assert plan["cases"] and all(c["expect_flagged"] in (True, False) for c in plan["cases"])
+    assert sum(c["expect_flagged"] for c in plan["cases"]) >= len(RM1["branches"]), hit_labels
+
+
+# ─────────────────── 4. 接線:generate_cases 先走結構路徑 ───────────────────
+
+class _Profile:
+    model = "x"
+    max_output_tokens = 1000
+    num_ctx = 32768
+    temperature = 0.0
+    seed = None
+    reasoning_effort = None
+
+
+class _Cfg:
+    endpoint = "http://x/v1"
+    api_key = "k"
+
+    def role_profile(self, _role):
+        return _Profile()
+
+    def profile(self, _name=None):
+        return _Profile()
+
+
+def _model(replies, *, finish="stop", boom=None):
+    """假的 run_agent:依序回 replies;第一次呼叫丟 boom(有給的話)。記下每次的 system。"""
+    calls = []
+
+    async def run(cfg, profile, system, user, hub=None, meta=None, **kw):
+        calls.append(system)
+        if boom is not None and len(calls) == 1:
+            raise boom
+        if meta is not None and finish:
+            meta["finish_reason"] = finish
+            meta["input_completeness"] = "complete"   # 端點回報讀完了
+        reply = replies[min(len(calls) - 1, len(replies) - 1)]
+        return reply if isinstance(reply, str) else json.dumps(reply, ensure_ascii=False)
+    run.calls = calls
+    return run
+
+
+# 原本的做法(模型逐筆寫測資)第一次就給一份合法、兩向都有的計畫
+_MODEL_PLAN = {"schema_ddl": ["CREATE TABLE t (id INT)"],
+               "conditions": [{"id": "C1", "desc": "x"}],
+               "cases": [{"case_id": "C1-T", "condition_id": "C1", "direction": "true",
+                          "expect_flagged": True, "note": "", "rows": [["t", 1]]},
+                         {"case_id": "C1-F", "condition_id": "C1", "direction": "false",
+                          "expect_flagged": False, "note": "", "rows": [["t", 2]]}]}
+
+
+def _gen(monkeypatch, run, spec=R140_SPEC, **kw):
+    monkeypatch.setattr(spec_exec, "run_agent", run)
+    return asyncio.run(spec_exec.generate_cases(_Cfg(), "R-140", spec, **kw))
+
+
+def test_結構放得進時只呼叫模型一次_用程式產生的測資(monkeypatch):
+    run = _model([EXAMPLE_R140])
+    plan, gaps, dropped = _gen(monkeypatch, run)
+    assert run.calls == [spec_exec.STRUCTURE_SYSTEM]
+    assert plan["generation"] == spec_struct.GENERATION_STRUCTURE and plan["cases"]
+    assert "structure_skipped" not in plan and dropped == []
+
+
+@pytest.mark.parametrize("reply,needle", [
+    ({**EXAMPLE_R140, "supported": False, "unsupported_reasons": ["要 join 帳戶主檔"]},
+     "規格放不進結構:要 join 帳戶主檔"),
+    ({**EXAMPLE_R140, "table": "nope"}, "結構不能用"),
+    ("這不是 JSON", "抽結構的模型輸出不是 JSON 物件"),
+], ids=["放不進", "結構不能用", "不是JSON"])
+def test_結構路徑走不通時退回原本的做法並寫明原因(monkeypatch, reply, needle):
+    run = _model([reply, _MODEL_PLAN])
+    plan, _, _ = _gen(monkeypatch, run)
+    assert len(run.calls) == 2 and run.calls[0] == spec_exec.STRUCTURE_SYSTEM
+    assert plan.get("generation") != spec_struct.GENERATION_STRUCTURE and plan["cases"]
+    assert needle in plan["structure_skipped"], plan["structure_skipped"]
+
+
+def test_抽結構的輸出不完整時退回(monkeypatch):
+    run = _model([EXAMPLE_R140, _MODEL_PLAN], finish=None)
+    plan, _, _ = _gen(monkeypatch, run)
+    assert "被截斷或無法確認完整" in plan["structure_skipped"]
+
+
+def test_抽結構的模型呼叫失敗時退回_原因只寫類型(monkeypatch):
+    run = _model([_MODEL_PLAN], boom=RuntimeError("http://10.0.0.1:11434 秘密"))
+    plan, _, _ = _gen(monkeypatch, run)
+    assert plan["structure_skipped"].startswith("抽結構的模型呼叫失敗")
+    assert "10.0.0.1" not in plan["structure_skipped"]
+
+
+def test_抽結構時剩的時間不夠_不退回原本的做法_記成沒跑完(monkeypatch):
+    """沒有送出的請求,退回去也一樣送不出去,只會再撞一次。"""
+    from orchestrator import agent
+    run = _model([_MODEL_PLAN], boom=agent.LlmNoTimeLeft("x"))
+    plan, gaps, _ = _gen(monkeypatch, run)
+    assert run.calls == [spec_exec.STRUCTURE_SYSTEM], "時間不夠就不再呼叫模型"
+    assert plan["timed_out"] is True and plan["cases"] == []
+    assert plan["structure_skipped"].startswith("抽結構的模型呼叫失敗")
+
+
+def test_抽結構的請求逾時但時間還夠_照樣退回原本的做法(monkeypatch):
+    import httpx
+    import openai
+    run = _model([_MODEL_PLAN], boom=openai.APITimeoutError(request=httpx.Request("POST", "http://x")))
+    plan, _, _ = _gen(monkeypatch, run)
+    assert len(run.calls) == 2 and plan["cases"] and "timed_out" not in plan
+
+
+def test_產生器出錯時退回_不讓執行驗證中斷(monkeypatch):
+    def boom(*a, **kw):
+        raise ZeroDivisionError("x")
+    monkeypatch.setattr(spec_struct, "build_plan", boom)
+    run = _model([EXAMPLE_R140, _MODEL_PLAN])
+    plan, _, _ = _gen(monkeypatch, run)
+    assert plan["structure_skipped"] == "照結構產生測資時出錯(ZeroDivisionError)"
+
+
+def test_接著上次的缺口補時不走結構路徑(monkeypatch):
+    run = _model([_MODEL_PLAN])
+    plan, _, _ = _gen(monkeypatch, run, seed_plan=copy.deepcopy(_MODEL_PLAN))
+    assert spec_exec.STRUCTURE_SYSTEM not in run.calls and "structure_skipped" not in plan
+
+
+def test_抽結構的prompt帶兩份範例與要轉換的規格():
+    p = spec_struct.build_prompt("要轉換的規格內容", {"R-140": "範例一規格", "RETAIL_M1_EVAL": "範例二規格"})
+    assert p.index("範例一規格") < p.index("範例二規格") < p.index("要轉換的規格內容")
+    assert '"name": "R-140"' in p and '"name": "RETAIL_M1_EVAL"' in p
+
+
+# ─────────────────── 5. 結構路徑的案例不做標籤檢查 ───────────────────
+
+def test_結構路徑的案例不做標籤檢查_不會全部變成待驗證(monkeypatch):
+    """預期值由程式照結構算,沒有判斷式可比;做標籤檢查的話每個案例都是「標籤沒有驗到」。"""
+    import sys
+    import types
+
+    class Cur:
+        description = [("col",)]
+
+        def execute(self, sql, params=None):
+            self.description = [("col",)] if sql.lstrip().upper().startswith("SELECT") else None
+
+        def fetchone(self):
+            return ("16.0.1000.6", "Developer Edition")
+
+        def fetchall(self):
+            return []
+
+        def close(self):
+            pass
+
+    class Con:
+        def __init__(self, **kw):
+            pass
+
+        def cursor(self):
+            return Cur()
+
+        def rollback(self):
+            pass
+
+        def close(self):
+            pass
+
+    fake = types.ModuleType("pymssql")
+    fake.connect = lambda **kw: Con(**kw)
+    monkeypatch.setitem(sys.modules, "pymssql", fake)
+    monkeypatch.setattr(spec_exec, "_sandbox_params",
+                        lambda: {"server": "x", "port": 1433, "user": "sa", "password": "pw"})
+    monkeypatch.setattr(spec_exec, "_drop_stale_sandbox_dbs", lambda admin: None)
+    plan, _ = spec_struct.build_plan(spec_struct.norm_ir(copy.deepcopy(EXAMPLE_R140)), R140_SPEC)
+    plan["cases"] = plan["cases"][:4]
+    out = spec_exec.execute_cases("SELECT account_id FROM txn_log", plan)
+    assert not out.get("sandbox_error"), out.get("sandbox_error")
+    assert out["case_results"] and spec_exec._unverified(out["case_results"]) == []
+    assert all("label_ok" not in r for r in out["case_results"])
+
+
+def test_下標籤結論那一步也不碰結構路徑的案例():
+    """兩道防線各自守住:execute_cases 不算判斷式,_apply_label_checks 也不下結論(之後有人
+    在別的地方補了真假向量,結構路徑的案例照樣不會被判成標籤不符)。"""
+    plan, _ = spec_struct.build_plan(spec_struct.norm_ir(copy.deepcopy(EXAMPLE_R140)), R140_SPEC)
+    c = plan["cases"][0]
+    results = [{"case_id": c["case_id"], "condition_id": c["condition_id"],
+                "direction": c["direction"], "ok": True}]
+    spec_exec._apply_label_checks(plan, results, {c["case_id"]: {"B1": not c["expect_flagged"]}})
+    assert "label_ok" not in results[0] and "label_mismatch" not in results[0]
+
