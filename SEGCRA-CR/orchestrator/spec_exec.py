@@ -39,6 +39,7 @@ from .config import Config, PKG_ROOT, check_config_file, env_int, env_text
 from .error_text import error_label
 from .isolation import run_in_thread
 from .text_fields import as_text
+from . import spec_struct
 
 SPECS_DIR = PKG_ROOT / "specs"
 
@@ -962,12 +963,87 @@ def _retry_prompt(spec_code: str, spec_text: str, gaps: list[str],
             + f"規則 {spec_code} 規格:\n{spec_text}")
 
 
+STRUCTURE_SYSTEM = ("你是測試資料工程師。把異常交易規則的核定規格轉成結構化的 JSON,"
+                    "只輸出 JSON。不寫任何測試資料,也不算預期值。")
+
+
+async def _structure_plan(cfg: Config, spec_code: str, spec_text: str,
+                          profile) -> spec_struct.StructResult:
+    """結構路徑:模型只把規格填成結構(呼叫一次),資料與預期值由 spec_struct 產生。
+
+    走不了時回 plan=None 與原因(規格放不進結構、模型輸出不是合法的結構、結構跟規格原文
+    對不上、模型呼叫失敗),由 generate_cases 改用原本的做法。範例用 specs/ 裡的 R-140 與
+    RETAIL_M1_EVAL(讀不到就少一個範例,不影響這次)。"""
+    examples = {}
+    for code, _ in spec_struct.EXAMPLES:
+        try:
+            examples[code] = (PKG_ROOT / "specs" / f"{code}.md").read_text(encoding="utf-8")
+        except OSError:
+            continue
+    user = spec_struct.build_prompt(spec_text, examples)
+    meta: dict = {}
+    try:
+        raw = await run_agent(cfg, profile, STRUCTURE_SYSTEM, user, hub=None,
+                              use_tools=False, verbose=False, meta=meta)
+    except Exception as e:      # noqa: BLE001 — 模型呼叫失敗:改用原本的做法,原因只記類型
+        return spec_struct.StructResult(reason=f"抽結構的模型呼叫失敗({error_label(e)})",
+                                        timed_out=is_timeout(e))
+    if output_completeness(meta, profile.max_output_tokens) != "complete":
+        return spec_struct.StructResult(reason="抽結構的模型輸出被截斷或無法確認完整")
+    ir = extract_json(raw)
+    if not isinstance(ir, dict):
+        return spec_struct.StructResult(reason="抽結構的模型輸出不是 JSON 物件")
+    if ir.get("supported") is not True:
+        why = "、".join(str(x) for x in (ir.get("unsupported_reasons") or []))[:300] or "沒有寫原因"
+        return spec_struct.StructResult(reason=f"規格放不進結構:{why}")
+    problems = spec_struct.validate(ir, spec_text)
+    if problems:
+        return spec_struct.StructResult(reason="結構不能用:" + ";".join(problems[:5]))
+    try:
+        plan, gaps = spec_struct.build_plan(spec_struct.norm_ir(ir), spec_text)
+    except Exception as e:      # noqa: BLE001 — 產生器自己出錯:不讓整段執行驗證中斷
+        return spec_struct.StructResult(reason=f"照結構產生測資時出錯({type(e).__name__})")
+    cols_by_table = _ddl_columns(plan["schema_ddl"])
+    bad = [c["case_id"] for c in plan["cases"] if _rows_fit_ddl(c["rows"], cols_by_table)]
+    if bad:
+        return spec_struct.StructResult(
+            reason=f"照結構產生的 {len(bad)} 個案例不合資料表定義(案例 {'、'.join(bad[:5])})")
+    if not plan["cases"]:
+        return spec_struct.StructResult(reason="照結構產生不出任何案例")
+    return spec_struct.StructResult(plan=plan, gaps=gaps)
+
+
 async def generate_cases(cfg: Config, spec_code: str, spec_text: str,
                          profile_name: str | None = None,
                          max_attempts: int = 3,
                          seed_plan: dict | None = None,
                          ) -> tuple[dict, list[str], list[dict]]:
-    """角色一:LLM 依 spec 生成測資計畫,回傳 (plan, gaps, dropped)。
+    """角色一:測資計畫,回傳 (plan, gaps, dropped)。
+
+    **先走結構路徑**(見 _structure_plan 與 spec_struct):模型只抽結構,資料與預期值由
+    程式產生。走不了時(規格放不進結構、結構不能用、模型呼叫失敗)改用原本的做法
+    (_generate_cases_model:模型逐筆寫測資),並在計畫上記下 `structure_skipped` 寫明原因。
+    `seed_plan` 給定時(接著上一次的缺口補)只用原本的做法:那是原本做法的補缺。"""
+    profile = cfg.role_profile("testgen") if profile_name is None else cfg.profile(profile_name)
+    skipped = None
+    if seed_plan is None:
+        st = await _structure_plan(cfg, spec_code, spec_text, profile)
+        if st.plan is not None:
+            return st.plan, st.gaps, []
+        skipped = st.reason
+    plan, gaps, dropped = await _generate_cases_model(cfg, spec_code, spec_text, profile_name,
+                                                      max_attempts, seed_plan)
+    if skipped:
+        plan = {**plan, "structure_skipped": skipped}
+    return plan, gaps, dropped
+
+
+async def _generate_cases_model(cfg: Config, spec_code: str, spec_text: str,
+                         profile_name: str | None = None,
+                         max_attempts: int = 3,
+                         seed_plan: dict | None = None,
+                         ) -> tuple[dict, list[str], list[dict]]:
+    """原本的做法:LLM 依 spec 逐筆生成測資計畫,回傳 (plan, gaps, dropped)。
 
     只要有合法案例就接受、不管 coverage_gaps 是否為空,曾經是這裡的行為——
     但單次 LLM 取樣的覆蓋度本身會飄(同一份規格、同一個 prompt,不同次呼叫
@@ -1545,8 +1621,12 @@ def execute_cases(sql: str, plan: dict, deadline: float | None = None) -> dict:
                 # 「標籤驗過了」的假訊號,比沒有這一欄更糟。
                 # 沒有條件可比時不下任何標籤結論——那道守衛在 _apply_label_checks
                 # 裡(一處就好);這裡只管算,算不出來的原因往下傳
-                conds = plan.get("conditions") or []
-                actual_conds, label_skip = _eval_conditions(c, conds)
+                if plan.get("generation") == spec_struct.GENERATION_STRUCTURE:
+                    # 結構路徑:預期值由程式照結構算,沒有判斷式可比,標籤檢查不適用
+                    actual_conds, label_skip = None, None
+                else:
+                    conds = plan.get("conditions") or []
+                    actual_conds, label_skip = _eval_conditions(c, conds)
             finally:
                 try:
                     con.rollback()
@@ -1562,7 +1642,7 @@ def execute_cases(sql: str, plan: dict, deadline: float | None = None) -> dict:
                 # 結論留到全部跑完再下:變體要跟它那一支的基準比,而基準不一定
                 # 排在變體前面(見 _apply_label_checks)。
                 truth[case["case_id"]] = actual_conds
-            else:
+            elif label_skip is not None:
                 # 標籤沒驗到要留下痕跡:少了這一欄,「沒驗」跟「驗過沒問題」在
                 # 報告上長得一樣
                 r["label_unverified"] = label_skip
@@ -1979,7 +2059,7 @@ def _apply_label_checks(plan: dict, results: list[dict], truth: dict) -> None:
     那種案例一律不下結論(沒有 label_ok 這一欄),不可以當成「驗過了」。
     """
     conds = plan.get("conditions") or []
-    if not conds:
+    if not conds or plan.get("generation") == spec_struct.GENERATION_STRUCTURE:
         return
     cols_by_table = _ddl_columns(plan.get("schema_ddl") or [])
     by_case = {c.get("case_id"): c for c in plan.get("cases") or []}
