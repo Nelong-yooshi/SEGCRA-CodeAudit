@@ -78,6 +78,8 @@ class ColdRead:
     truncated: bool = False                          # 沒看完(送出前沒送完,或送出後被截掉)
     omitted: list = field(default_factory=list)      # 送出前沒有送出(或只送出一部分)的段落
     unread: str | None = None                        # 送出後判斷沒看完的原因(固定文字)
+    # 送出後判斷沒看完時,run_agent 記下的數字(哪一輪、讀入量、估計送出量、num_ctx;agent._record_input)
+    input_detail: dict | None = None
 
 
 def _clip(text) -> str:
@@ -285,7 +287,7 @@ async def cold_read(cfg: Config, mr: dict, head_texts: dict | None = None) -> Co
                     locations=locate(quotes, sections) if flagged else [],
                     quotes=[_clip(q) for q in quotes] if flagged else [],
                     truncated=bool(omitted) or unread is not None, omitted=omitted,
-                    unread=unread)
+                    unread=unread, input_detail=meta.get("input_detail") if unread else None)
 
 
 def _places(result: ColdRead) -> list:

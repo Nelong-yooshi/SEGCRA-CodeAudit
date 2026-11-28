@@ -207,13 +207,30 @@ def _input_truncated(report):
 READ = {"input_completeness": "complete"}
 
 
-def test_輸入被截斷_補一條_程式來源():
+def test_輸入被截斷_記成主審查沒跑完_內文寫出數字():
+    """沒讀完是「主審查沒跑完」,不是缺陷:帶 stage(review_incomplete 認得到),內文寫出哪一輪、
+    端點讀了多少、估計送了多少、num_ctx,看的人才分得出是 MR 太大還是端點設定不對。"""
+    from orchestrator import agent
+    detail = {"round": 2, "prompt_tokens": 32768, "estimated_tokens": 43135, "sent_chars": 49403,
+              "num_ctx": 32768, "reason": agent.INPUT_NEAR_LIMIT}
     report = pipeline.enforce_truncation(
         {"findings": []}, {"input_completeness": "truncated", "finish_reason": "stop",
-                           "input_detail": {"reason": "端點讀到的比送出的內容少很多"}}, 8192)
+                           "input_detail": detail}, 8192)
     [f] = _input_truncated(report)
-    assert f["title"] == pipeline._INPUT_TRUNCATED_TITLE and "少很多" in f["detail"]
+    assert f["title"] == pipeline._INPUT_TRUNCATED_TITLE and f["stage"] == "主審查"
+    for text in ("第 2 輪", "32768 tokens", "43135 tokens", "49403 字元", "num_ctx 32768",
+                 agent.INPUT_NEAR_LIMIT):
+        assert text in f["detail"], text
     assert f["_source"] == pipeline.PROGRAM_SOURCE
+    assert pipeline.review_incomplete(report) == [f["title"]]
+
+
+def test_原因不認得時不回顯_也不說成沒有回報():
+    report = pipeline.enforce_truncation(
+        {"findings": []}, {"input_completeness": "truncated", "finish_reason": "stop",
+                           "input_detail": {"reason": "端點回的任意字串"}}, 8192)
+    [f] = _input_truncated(report)
+    assert "任意字串" not in f["detail"] and "沒有回報讀入量" not in f["detail"]
 
 
 def test_輸入讀完了_不補():

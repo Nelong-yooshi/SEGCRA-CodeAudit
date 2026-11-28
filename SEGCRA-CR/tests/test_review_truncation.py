@@ -484,3 +484,31 @@ def test_模型自己輸出同標題的info_會被程式的取代(review):
 def test_用完回合的摘要不含任何檢核點的關鍵字():
     for code, words in pipeline._HINT_KEYWORDS.items():
         assert not [w for w in [code, *words] if w in pipeline._EXHAUSTED_SUMMARY], code
+
+
+# ─────────────────── 主審查沒跑完是「沒跑完」,不是缺陷(#172 要修的 5) ───────────────────
+
+_NEAR = {"input_completeness": "truncated",
+         "input_detail": {"round": 1, "prompt_tokens": 32768, "estimated_tokens": 43135,
+                          "sent_chars": 49403, "num_ctx": 32768,
+                          "reason": "讀入量加上輸出上限超過上下文,前面的內容可能被端點截掉"}}
+
+
+@pytest.mark.parametrize("meta", [
+    {"finish_reason": "stop", "completion_tokens": 500, **_NEAR},                       # 中文規格為主
+    {"finish_reason": "stop", "completion_tokens": 500, **_NEAR,
+     "input_detail": {**_NEAR["input_detail"], "estimated_tokens": 50601, "sent_chars": 151803}},  # 純 SQL
+    {"finish_reason": "stop", "completion_tokens": 500},                                # 沒回報讀入量
+    LENGTH,                                                                             # 輸出被截斷
+    {"finish_reason": None, "completion_tokens": None, **READ},                         # 沒回報結束原因
+    {**EXHAUSTED, **READ},                                                              # 用完回合
+], ids=["中文規格為主", "純SQL", "沒回報讀入量", "輸出被截斷", "沒回報結束原因", "用完回合"])
+def test_主審查沒跑完_記成待驗證_不扣分不放行(review, meta):
+    """沒讀到全部的 MR、輸出被切、用完回合,模型說「沒問題」都不是對整個 MR 的結論:帶 stage,
+    review_incomplete 認得到(CI 那條路是沒有結論 5,不是審完了 3);不扣分,作者不會以為自己的
+    SQL 有問題;決策不是自動放行。"""
+    report, _, _ = review(CLEAN_REPORT, meta)
+    main = [f for f in report["findings"] if f.get("stage") == pipeline.MAIN_REVIEW_STAGE]
+    assert main and set(pipeline.review_incomplete(report)) >= {f["title"] for f in main}
+    assert report["decision"] != "auto_approved"
+    assert report["score"] == 100, "待驗證不扣分"

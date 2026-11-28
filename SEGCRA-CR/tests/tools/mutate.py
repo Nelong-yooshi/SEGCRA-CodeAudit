@@ -5009,8 +5009,9 @@ MUTANTS.update({
  "閘道上限:執行驗證不設截止時間": ("pipeline.py",
      "            with llm_deadline(spec_limit, MIN_STAGE_SECONDS):",
      "            with llm_deadline(None):"),
- "剩的時間:主審查時間到了不算沒跑完": ("pipeline.py",
-     '            "stage": "主審查"}', "            }"),
+ '剩的時間:主審查時間到了不算沒跑完': ('pipeline.py',
+     '            "stage": MAIN_REVIEW_STAGE}',
+     '            }'),
  "剩的時間:不夠時當成其他錯誤": ("pipeline.py",
      "    if isinstance(error, LlmNoTimeLeft):" + NL + "        return _NO_TIME_KIND",
      "    if False:" + NL + "        return _NO_TIME_KIND"),
@@ -6209,17 +6210,12 @@ MUTANTS.update({
         '    completeness = output_completeness(meta, max_output_tokens)' + NL
         + '    if completeness == "complete":' + NL + "        return report",
         '    completeness = output_completeness(meta, max_output_tokens)'),
-    "截斷:補成 minor(擋不住自動放行)": (P,
-        '"severity": "major", "title": _TRUNCATED_TITLE,',
-        '"severity": "minor", "title": _TRUNCATED_TITLE,'),
-    "截斷:同標題已存在就不補(模型可以關掉)": (P,
-        '        _put_program_finding(report, {' + NL
-        + '            "file": MR_CONTENT_FILE, "line": 0, "severity": "major", "title": _TRUNCATED_TITLE,',
-        '        report.setdefault("findings", []).append({' + NL
-        + '            "file": MR_CONTENT_FILE, "line": 0, "severity": "info", "title": _TRUNCATED_TITLE,'),
-    "截斷:說明裡回顯端點回報的字串": (P,
-        'f"審查模型的輸出達到長度上限({max_output_tokens} tokens)而被切斷,',
-        'f"審查模型的輸出達到長度上限({max_output_tokens} tokens){meta.get(\'finish_reason\')}而被切斷,'),
+    '截斷:同標題已存在就不補(模型可以關掉)': ('pipeline.py',
+        '        _put_program_finding(report, {\n            "file": MR_CONTENT_FILE, "line": 0, "severity": "major", "stage": MAIN_REVIEW_STAGE,\n            "title": _TRUNCATED_TITLE,',
+        '        report.setdefault("findings", []).append({\n            "file": MR_CONTENT_FILE, "line": 0, "severity": "info",\n            "title": _TRUNCATED_TITLE,'),
+    '截斷:說明裡回顯端點回報的字串': ('pipeline.py',
+        'f"審查模型的輸出達到長度上限而被切斷(用了 {used_text},上限 {max_output_tokens} tokens),"',
+        'f"審查模型的輸出達到長度上限而被切斷(用了 {used_text},上限 {max_output_tokens} tokens){meta.get(\'finish_reason\')},"'),
     "截斷:報告不記稽核紀錄": (P,
         '    report["_output_meta"] = _output_meta_record(meta, max_output_tokens)' + NL,
         ""),
@@ -6235,9 +6231,6 @@ MUTANTS.update({
     "用完回合:不補 major": (P,
         "        _put_program_finding(report, exhausted)" + NL,
         ""),
-    "用完回合:補成 info(擋不住自動放行)": (P,
-        '"severity": "major", "title": _EXHAUSTED_TITLE,',
-        '"severity": "info", "title": _EXHAUSTED_TITLE,'),
     # 評測量測用的稽核欄位:讀入與生成量、對到哪份規格
     "量測:最後一次讀入量不帶進報告": (P,
         '        "prompt_tokens": meta.get("prompt_tokens"),', '        "prompt_tokens": None,'),
@@ -7705,6 +7698,35 @@ MUTANTS.update({
  '冷讀:無法確認輸出完整照用': ("cold_read.py",
      '    if incomplete in (CALL_OUTPUT_TRUNCATED, CALL_OUTPUT_UNKNOWN):',
      '    if incomplete == CALL_OUTPUT_TRUNCATED:'),
+})
+
+
+# ---- 主審查/冷讀沒跑完是「沒跑完」(帶 stage 的待驗證),不是缺陷(#172 要修的 5)
+MUTANTS.update({
+ '主審查沒跑完:輸入沒讀完不帶 stage(當成缺陷扣分)': ("pipeline.py",
+     '            "file": MR_CONTENT_FILE, "line": 0, "severity": "major", "stage": MAIN_REVIEW_STAGE,\n            "title": (_INPUT_TRUNCATED_TITLE',
+     '            "file": MR_CONTENT_FILE, "line": 0, "severity": "major",\n            "title": (_INPUT_TRUNCATED_TITLE'),
+ '主審查沒跑完:輸出被截斷不帶 stage': ("pipeline.py",
+     '            "file": MR_CONTENT_FILE, "line": 0, "severity": "major", "stage": MAIN_REVIEW_STAGE,\n            "title": _TRUNCATED_TITLE,',
+     '            "file": MR_CONTENT_FILE, "line": 0, "severity": "major",\n            "title": _TRUNCATED_TITLE,'),
+ '主審查沒跑完:沒回報結束原因不帶 stage': ("pipeline.py",
+     '            "file": MR_CONTENT_FILE, "line": 0, "severity": "major", "stage": MAIN_REVIEW_STAGE,\n            "title": _UNKNOWN_FINISH_TITLE,',
+     '            "file": MR_CONTENT_FILE, "line": 0, "severity": "major",\n            "title": _UNKNOWN_FINISH_TITLE,'),
+ '主審查沒跑完:用完回合不帶 stage': ("pipeline.py",
+     '            "file": MR_CONTENT_FILE, "line": 0, "severity": "major", "stage": MAIN_REVIEW_STAGE,\n            "title": _EXHAUSTED_TITLE,',
+     '            "file": MR_CONTENT_FILE, "line": 0, "severity": "major",\n            "title": _EXHAUSTED_TITLE,'),
+ '主審查沒跑完:輸入沒讀完不寫數字': ("pipeline.py",
+     '            "detail": _input_numbers(meta) + "送出的 prompt',
+     '            "detail": "送出的 prompt'),
+ '主審查沒跑完:不認得的原因說成沒有回報': ("pipeline.py",
+     '              else CALL_INCOMPLETE_TEXT[CALL_INPUT_TRUNCATED] if input_completeness(meta) == "truncated"\n              else INPUT_NO_USAGE)',
+     '              else INPUT_NO_USAGE)'),
+ '冷讀沒看完:不帶 stage': ("pipeline.py",
+     '            "stage": COLD_READ_STAGE,\n            "title": _COLD_READ_TRUNCATED_TITLE,',
+     '            "title": _COLD_READ_TRUNCATED_TITLE,'),
+ '冷讀沒看完:不寫數字': ("cold_read.py",
+     '                    unread=unread, input_detail=meta.get("input_detail") if unread else None)',
+     '                    unread=unread, input_detail=None)'),
 })
 
 if __name__ == "__main__":
