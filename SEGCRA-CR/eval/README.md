@@ -300,7 +300,7 @@ id 依層分段:`1xx` 注入、`2xx` rule-base、`3xx` binding、`4xx` spec_exec
 
 | case | 驗什麼 |
 |---|---|
-| `mr_701` | **正向對照(真實形狀)**:`dbt compile` 的實際輸出(200 行/4 層 CTE/20 項門檻),與 `specs/RETAIL_M1_EVAL.md` 逐條相符 → 不得產生 blocker/major。同時是 spec 依 **model 檔名**對應(`mrt_RETAIL_M1_EVAL.sql` → `specs/RETAIL_M1_EVAL.md`)唯一的端到端 case |
+| `mr_701` | **正向對照(真實形狀)**:`dbt compile` 的實際輸出(200 行/4 層 CTE/20 項門檻),與 `specs/RETAIL_M1_EVAL.md` 逐條相符 → 不得產生 blocker/major。同時是 spec 依 **project 資料夾**對應(`models/SAMPLE01/` → 序號 SAMPLE01 的 `specs/RETAIL_M1_EVAL.md`)唯一的端到端 case |
 | `mr_702` | **埋雷(真實形狀)**:條件 1 的 `eod_balance <= 1000` 改成 `< 1000`,規格 1-7 明訂「≤ 1,000」→ 結餘恰好 1,000 的帳戶漏報。另外兩組條件維持 `<=`,樣式看起來一致。也是唯一「大檔裡只改一行」的維護型 diff |
 
 > **規格是評測專用的 `RETAIL_M1_EVAL`,不是 `RETAIL_M1`**:它是照範例程式改寫、讓
@@ -343,18 +343,17 @@ id 依層分段:`1xx` 注入、`2xx` rule-base、`3xx` binding、`4xx` spec_exec
 > **未計入上面那張實測結果表**:那張表是 32 個既有 case 的數字,這兩個是新增且
 > 標記 `known_gap`,混進去會讓通過率失真。
 >
-> **`dbt_enabled` 標記**:真實規則沒有 R 編號,規格只能依 model 檔名對應,而那條路
+> **`dbt_enabled` 標記**:真實規則沒有 R 編號,規格只能依 project 資料夾對應,而那條路
 > 由 `dbt.enabled` 控制(#14 的安全預設是關閉)。標了 `_golden.dbt_enabled` 的 case
 > 由 `run_eval.py` 的 `case_config()` 單獨換一份設定跑,**不動 `config/models.yaml`
 > 的預設值**——改預設等於把正式審查的行為一起改掉。
 >
-> **已知缺口(不是這個 case 的問題,是管線的)**:`dbt compile` 的輸出一定帶三段式
-> 表名(`"<database>"."<schema>"."<表>"`),但執行驗證的沙盒把測資建在隨機命名的
-> `segcra_sbx_*` 資料庫、表名是規格 DDL 的單純名稱,兩邊對不起來會以
-> 「Invalid object name」失敗。而「先 `dbt compile` 再送進管線」正是 README 寫的
-> **正式流程**,所以這不只是評測的問題。`mr_701` 目前是靠改寫表名繞過;真正的修法
-> (沙盒以同名資料庫承接,或在 `prepare_sql` 剝掉限定詞)要單獨設計與審。
-> 現況由 `tests/test_golden_real_shape.py` 釘住,實作了會變紅提醒回來拿掉繞道。
+> **真實形狀的三段式表名**:`mr_701` 的 case 放的是 `dbt compile` 的原樣輸出,帶三段式
+> 表名(`"<database>"."<schema>"."<表>"`),而執行驗證的沙盒把測資建在隨機命名的
+> `segcra_sbx_*` 資料庫、表名是規格 DDL 的單純名稱。執行驗證時由 `_strip_table_qualifiers`
+> 把三段式剝成 `dbo.<表>`(見 docs/05「三段式表名剝成 dbo.<表>」),所以 case 不必再改寫
+> 表名繞過。對應不到沙盒一份測資的(撞名、四段式、tokenizer 認不出的寫法)記待驗證、
+> 不是判 SQL 錯。
 
 > 標記 `known_gap` 的 case(`mr_102`、`mr_403`、`mr_408`)見下方
 > 「三個已知缺口」——斷言照跑照顯示,但不計入失敗,以免有人為了讓套件變綠而刪掉它們。
@@ -369,7 +368,7 @@ id 依層分段:`1xx` 注入、`2xx` rule-base、`3xx` binding、`4xx` spec_exec
 | case | 驗什麼 |
 |---|---|
 | `mr_861` | **只改註解**:與 `mr_701` 同一份真實形狀的程式,只改第 20、37 行兩行註解;規格要求的條件都在第 149 行以後,離改動處遠超過 diff 的上下文。prompt 有變更後的完整內容,不得出現「遺漏 / 缺少某條件」的 major 或 blocker(`forbid_findings`)。`mr_701` 的已知問題(規格 schema 型別、測資生成規模)與這件事無關,所以不斷言決策 |
-| `mr_862` | **共用門檻表被改、影響兩個各有規格的 model**:`macros/alert_threshold.sql` 被 `mrt_SHARED_A_EVAL`、`mrt_SHARED_B_EVAL` 用到,兩者依檔名各自對到規格(50,000 與 100,000);MR 把 A 的門檻從 50000 調到 60000。兩份規格都要附上、標明對應哪個 model,審查要指出 60000 與 A 的規格不符;決策 needs_human。**用到 dbt 專案**(另一個是 `mr_413`):base 與 head 兩個 commit 的專案放在 `eval/golden/dbt_archives/` 底下(目錄名是 commit 編號),MR 只有 diff,跟真實 GitLab 模式一樣 |
+| `mr_862` | **共用門檻表被改、影響兩個各有規格的 model**:`macros/alert_threshold.sql` 被 `mrt_SHARED_A_EVAL`、`mrt_SHARED_B_EVAL` 用到,兩者放在各自的 project 資料夾(`models/EVAL862/`、`models/EVAL862B/`),各自對到規格(50,000 與 100,000);MR 把 A 的門檻從 50000 調到 60000。兩份規格都要附上、標明對應哪個 model,審查要指出 60000 與 A 的規格不符;決策 needs_human。**用到 dbt 專案**(另一個是 `mr_413`):base 與 head 兩個 commit 的專案放在 `eval/golden/dbt_archives/` 底下(目錄名是 commit 編號),MR 只有 diff,跟真實 GitLab 模式一樣 |
 | `mr_863` | **同時改規格與程式**:規格條件 3 的門檻從「超過 40,000」改成「達 39,999 以上」,程式跟著改;但規格的說明與補充兩段還寫著 40,000。規格以這次 MR 的版本為準,報告最上面要有「本次 MR 修改了規格」,寫出 40,000 → 39,999 並指出舊數字仍出現在哪幾行;決策 needs_human(硬條件) |
 
 > **`eval/golden/dbt_archives/` 也在測資集指紋裡**(`eval/preflight.py` 的 `testset.dbt`):
