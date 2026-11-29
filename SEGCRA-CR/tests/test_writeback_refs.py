@@ -608,6 +608,11 @@ def _review_with(monkeypatch, tmp_path, replies: dict, findings=(), agent_error=
     async def run_agent(cfg, profile, system, user, hub, meta=None, **kw):
         if agent_error is not None:
             raise agent_error
+        if meta is not None:
+            # 正常的端點:乾淨結束、輸入讀完了。沒回報的話主審查要記成沒跑完(#172),
+            # 這一輪沒跑完就不收舊意見,不是這裡要測的
+            meta.update({"finish_reason": "stop", "completion_tokens": 10,
+                         "input_completeness": "complete"})
         return json.dumps({"summary": "ok", "findings": list(findings)})
     monkeypatch.setattr(pipeline, "run_agent", run_agent)
 

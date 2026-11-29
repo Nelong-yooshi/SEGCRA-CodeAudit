@@ -173,7 +173,8 @@ def measure(files: int, model_findings: int, latency: float, previous: int = 0) 
 
     async def run_agent(cfg, profile, system, user, hub, meta=None, **kw):
         if meta is not None:
-            meta.update({"finish_reason": "stop", "completion_tokens": 100})
+            meta.update({"finish_reason": "stop", "completion_tokens": 100,
+                         "input_completeness": "complete"})   # 乾淨結束、輸入讀完了(#172)
         return _model_report(model_findings)
 
     async def cold(cfg, mr, head_texts=None):
