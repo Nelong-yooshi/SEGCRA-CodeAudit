@@ -528,3 +528,46 @@ def test_評測腳本讀模型抽的結構_檢查不過時說原因(tmp_path, ca
     bad.write_text(json.dumps({**EXAMPLE_R140, "table": "nope"}), encoding="utf-8")
     assert check_frozen_testdata.structure_plan("R-140", str(bad))[0] is None
     assert "結構檢查不過" in capsys.readouterr().out
+
+
+# ─────────────────── 8. 條件真假的組合與比例分母為 0(#56 第 4 項) ───────────────────
+
+@pytest.mark.parametrize("k", [3, 7, 10])
+def test_兩兩組合蓋住任兩個條件的四種真假搭配(k):
+    import random
+    rows = spec_struct._pairwise(k, random.Random(1))
+    for i in range(k):
+        for j in range(i + 1, k):
+            assert {(r[i], r[j]) for r in rows} == {(True, True), (True, False), (False, True), (False, False)}
+    assert len(rows) < 2 ** k
+    assert rows == spec_struct._pairwise(k, random.Random(1)), "同一個種子每次一樣"
+
+
+def test_條件少時跑完整組合_多時改兩兩組合並記下沒跑幾個():
+    plan, _ = spec_struct.build_plan(spec_struct.norm_ir(copy.deepcopy(EXAMPLE_RM1)), RM1_SPEC)
+    notes = plan["combinations"]
+    assert any(n.startswith("分支 3:6 個條件,完整組合 64 個") for n in notes), notes
+    assert any(n.startswith("分支 1:7 個條件,兩兩組合") and "沒跑" in n for n in notes), notes
+    combos = [c for c in plan["cases"] if c["note"].startswith("組合 B3 ")]
+    assert len(combos) >= 60 and len({c["note"] for c in combos}) == len(combos)
+
+
+def test_單一條件的分支不另外做組合():
+    plan, _ = spec_struct.build_plan(spec_struct.norm_ir(copy.deepcopy(EXAMPLE_R140)), R140_SPEC)
+    assert plan["combinations"] == [] and not any(c["note"].startswith("組合") for c in plan["cases"])
+
+
+def test_比例指標有分母為0的案例_預期值照規格算成0():
+    g, cases, missed = spec_struct.generate(RM1, spec_struct.seed_for(RM1_SPEC))
+    [(label, case)] = [(l, c) for l, c in cases if "分母" in l]
+    rows = [r for r in case["rows"] if spec_struct._in_window(RM1, r, {})
+            and r["account_id"] == case["subject"]]
+    m = spec_struct.metrics(RM1, rows)
+    assert m["inbound_amt"] == 0 and m["io_ratio"] == 0
+    assert not any("分母" in x for x in missed)
+
+
+def test_組合的取捨附進報告_形狀檢查也留著():
+    plan, _ = spec_struct.build_plan(spec_struct.norm_ir(copy.deepcopy(EXAMPLE_RM1)), RM1_SPEC)
+    assert spec_struct.plan_audit(plan)["combinations"] == plan["combinations"]
+    assert spec_exec._shape_check(copy.deepcopy(plan))[0]["combinations"] == plan["combinations"]

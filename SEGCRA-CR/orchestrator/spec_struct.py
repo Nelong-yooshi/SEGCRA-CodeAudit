@@ -606,6 +606,92 @@ def _other_branches_false(gen: Gen, b: dict):
     return ok
 
 
+# 一支分支的條件真假組合:2^條件數 不超過這個數就跑完整組合,超過改用兩兩組合(任兩個條件的四種
+# 真假搭配都至少出現一次),並記下跑了幾個、沒跑幾個(不算覆蓋缺口:是刻意的取捨,不是沒驗到)
+MAX_FULL_COMBINATIONS = 64
+
+
+def _pairwise(k: int, rng: random.Random) -> list[tuple]:
+    """k 個二元條件的兩兩組合(貪婪):每一輪挑一組真假分配,盡量多蓋掉還沒出現過的
+    (條件 i, 條件 j, 真假, 真假);蓋完為止。用產生器的亂數,同一份規格每次一樣。"""
+    uncovered = {(i, j, a, b) for i in range(k) for j in range(i + 1, k)
+                 for a in (True, False) for b in (True, False)}
+    rows: list[tuple] = []
+    while uncovered:
+        i, j, a, b = sorted(uncovered)[0]
+        best, best_n = None, -1
+        for _ in range(30):
+            bits = [rng.random() < 0.5 for _ in range(k)]
+            bits[i], bits[j] = a, b
+            n = sum(1 for (x, y, p, q) in uncovered if bits[x] == p and bits[y] == q)
+            if n > best_n:
+                best, best_n = tuple(bits), n
+        rows.append(best)
+        uncovered -= {(x, y, p, q) for (x, y, p, q) in uncovered if best[x] == p and best[y] == q}
+    return rows
+
+
+def _combination_cases(g: Gen, cases: list) -> list[str]:
+    """每支分支的條件真假組合(不只一次改一個條件):回傳給報告看的說明。組合做不出來(指標之間
+    互相牽動,例如比例與它的分子分母)只記數量,不算覆蓋缺口。"""
+    import itertools
+    notes = []
+    for b in g.ir["branches"]:
+        conds = b["conds"]
+        k = len(conds)
+        if k < 2:
+            continue
+        full = 2 ** k
+        if full <= MAX_FULL_COMBINATIONS:
+            assigns, how = list(itertools.product((True, False), repeat=k)), "完整組合"
+        else:
+            assigns, how = _pairwise(k, g.rng), "兩兩組合"
+        made = infeasible = 0
+        for bits in assigns:
+            if all(bits):
+                continue                     # 全部成立就是基準案例,前面已經有
+            want = {}
+            for c, t in zip(conds, bits):
+                if t:
+                    want[c[0]] = g.t_iv(c)
+                else:
+                    ivs = g.f_ivs(c)
+                    if not ivs:
+                        want = None
+                        break
+                    want[c[0]] = g.rng.choice(ivs)
+            case = g.make(want, tries=200) if want is not None else None
+            if case:
+                cases.append((f"組合 B{b['id']} " + "".join("T" if t else "F" for t in bits), case))
+                made += 1
+            else:
+                infeasible += 1
+        skipped = full - len(assigns)
+        notes.append(f"分支 {b['id']}:{k} 個條件,{how} {len(assigns)} 個(全部 {full} 個"
+                     + (f",沒跑 {skipped} 個" if skipped else "") + f");產生 {made} 個案例"
+                     + (f",{infeasible} 個組合做不出來" if infeasible else ""))
+    return notes
+
+
+def _ratio_zero_den_cases(g: Gen, cases: list, missed: list) -> None:
+    """比例指標分母為 0 的案例(規格:分母為 0 時比例是 0):先試在某支分支的其他條件成立時把分母
+    做成 0,做不出來就只要求分母是 0。都做不出來列成覆蓋缺口。"""
+    ir = g.ir
+    for rn, (_, _num, den) in g.ratio_metrics.items():
+        den_class = ir["metrics"][den][1] if len(ir["metrics"][den]) > 1 else None
+        same = {k for k, v in ir["metrics"].items() if len(v) > 1 and v[1] == den_class}
+        wants = [{**{c[0]: g.t_iv(c) for c in b["conds"] if c[0] not in same | {rn}},
+                  den: (Decimal(0), Decimal(0))} for b in ir["branches"]]
+        wants.append({den: (Decimal(0), Decimal(0))})
+        for want in wants:
+            c = g.make(want, tries=300)
+            if c:
+                cases.append((f"{rn} 分母 {den}=0", c))
+                break
+        else:
+            missed.append(f"{rn} 分母為 0 的案例產生不出來")
+
+
 def _random_cases(g: Gen, n_free=10, n_base=3, n_var=2) -> list:
     ir, cases = g.ir, []
     for b in ir["branches"]:
@@ -682,6 +768,8 @@ def generate(ir: dict, seed: int) -> tuple[Gen, list, list[str]]:
                     else:
                         missed.append(f"分支 {b['id']} 的 {cond[0]} 四捨五入邊界 {raw} 產生不出來")
 
+    g.notes = _combination_cases(g, cases)
+    _ratio_zero_den_cases(g, cases, missed)
     pool = [c for _, c in cases]
 
     def pivotal(case, pert):
@@ -1103,7 +1191,8 @@ def related_lines(structure: list, note: str) -> list[str]:
 
 def plan_audit(plan: dict) -> dict:
     """測資計畫的生成方式與結構,原樣附進執行驗證的結果(報告的 _spec_exec)。"""
-    return {k: plan[k] for k in ("generation", "structure", "structure_skipped") if k in plan}
+    return {k: plan[k] for k in ("generation", "structure", "combinations", "structure_skipped")
+            if k in plan}
 
 
 def build_plan(ir: dict, spec_text: str) -> tuple[dict, list[str]]:
@@ -1122,7 +1211,9 @@ def build_plan(ir: dict, spec_text: str) -> tuple[dict, list[str]]:
     conditions = [{"id": f"B{b['id']}", "desc": line}
                   for b, line in zip(ir["branches"], [x for x in describe(ir) if x.startswith("分支")])]
     plan = {"schema_ddl": list(ir["ddl"]), "conditions": conditions, "cases": out,
-            "generation": GENERATION_STRUCTURE, "structure": describe(ir)}
+            "generation": GENERATION_STRUCTURE, "structure": describe(ir),
+            # 條件真假組合跑了哪些(完整或兩兩組合、沒跑幾個):不是缺口,報告要看得到這個取捨
+            "combinations": list(getattr(g, "notes", []))}
     gaps = [f"結構路徑找不到能讓結果翻轉的案例:{m}" for m in missed]
     return plan, gaps
 

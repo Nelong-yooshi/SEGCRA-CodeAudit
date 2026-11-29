@@ -542,8 +542,9 @@ def _shape_check_structure(plan: dict, ddl: list) -> tuple[dict, list[str], list
     conds = [c for c in plan.get("conditions") or [] if isinstance(c, dict) and c.get("id")]
     out = {"schema_ddl": ddl, "conditions": conds, "cases": cases,
            "generation": spec_struct.GENERATION_STRUCTURE}
-    if isinstance(plan.get("structure"), list):
-        out["structure"] = [str(x) for x in plan["structure"]]
+    for key in ("structure", "combinations"):
+        if isinstance(plan.get(key), list):
+            out[key] = [str(x) for x in plan[key]]
     return out, gaps, dropped
 
 

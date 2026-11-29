@@ -7818,9 +7818,9 @@ MUTANTS.update({
  '產生:種子不看規格內容': ("spec_struct.py",
      '    return int(hashlib.sha256((spec_text or "").encode("utf-8")).hexdigest()[:8], 16)',
      '    return 42'),
- '產生:不標生成方式': ("spec_struct.py",
-     '            "generation": GENERATION_STRUCTURE, "structure": describe(ir)}',
-     '            "structure": describe(ir)}'),
+ '產生:不標生成方式': ('spec_struct.py',
+     '            "generation": GENERATION_STRUCTURE, "structure": describe(ir),\n',
+     '            "structure": describe(ir),\n'),
  '接線:結構路徑不檢查結構': ("spec_exec.py",
      '    problems = spec_struct.validate(ir, spec_text)',
      '    problems = []'),
@@ -7850,8 +7850,8 @@ MUTANTS.update({
 
 # ---- #56 第 5 項:報告附上結構,不符時標出對應的結構條目
 MUTANTS.update({
- '結構報告:不附生成方式與結構': ("spec_struct.py",
-     '    return {k: plan[k] for k in ("generation", "structure", "structure_skipped") if k in plan}',
+ '結構報告:不附生成方式與結構': ('spec_struct.py',
+     '    return {k: plan[k] for k in ("generation", "structure", "combinations", "structure_skipped")\n            if k in plan}',
      '    return {}'),
  '結構報告:不符時不附對應的結構條目': ("spec_exec.py",
      '            return f"(對應結構:{\';\'.join(lines)})" if lines else ""',
@@ -7879,6 +7879,26 @@ MUTANTS.update({
  '凍結:prompt 雜湊不看生成方式': ("../eval/testdata_cache.py",
      '    if generation == "structure":\n        from orchestrator import spec_struct',
      '    if False:\n        from orchestrator import spec_struct'),
+})
+
+
+# ---- #56 第 4 項:條件真假的組合(門檻內完整、超過兩兩)、比例分母為 0
+MUTANTS.update({
+ '組合:不做條件真假組合(只有一次改一個條件)': ("spec_struct.py",
+     '    g.notes = _combination_cases(g, cases)',
+     '    g.notes = []'),
+ '組合:完整組合的門檻內也改用兩兩組合': ("spec_struct.py",
+     '        if full <= MAX_FULL_COMBINATIONS:',
+     '        if False:'),
+ '組合:兩兩組合沒蓋完就停': ("spec_struct.py",
+     '        uncovered -= {(x, y, p, q) for (x, y, p, q) in uncovered if best[x] == p and best[y] == q}',
+     '        uncovered = set()'),
+ '組合:報告不記組合的取捨': ("spec_struct.py",
+     '            "combinations": list(getattr(g, "notes", []))}',
+     '            "combinations": []}'),
+ '分母為0:不產生分母為 0 的案例': ("spec_struct.py",
+     '    _ratio_zero_den_cases(g, cases, missed)',
+     '    pass'),
 })
 
 if __name__ == "__main__":
