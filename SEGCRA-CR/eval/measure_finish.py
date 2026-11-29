@@ -74,6 +74,9 @@ class _FakeGitLab(BaseHTTPRequestHandler):
             items = [{"new_path": p, "old_path": p, "diff": "@@ -0,0 +1 @@\n+" + t}
                      for p, t in self.files.items()]
             body, headers = items, {"X-Next-Page": ""}
+        elif method == "GET" and rest.endswith("/notes"):
+            # 貼總結前先找上一則(有記號的那則)。這裡一律回空清單 = 第一次審查
+            kind, body, headers = "GET 留言清單", [], {}
         elif method == "GET" and rest.endswith("/discussions"):
             # 重審會先把上一輪我們開的行內討論標成已解決。previous = 0 是第一次審查(空清單);
             # 大於 0 時回上一輪留下的那些(帶記號、作者是自己、還沒解決),照 GitLab 的形狀分頁
