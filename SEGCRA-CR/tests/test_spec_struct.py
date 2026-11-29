@@ -391,3 +391,63 @@ def test_下標籤結論那一步也不碰結構路徑的案例():
     spec_exec._apply_label_checks(plan, results, {c["case_id"]: {"B1": not c["expect_flagged"]}})
     assert "label_ok" not in results[0] and "label_mismatch" not in results[0]
 
+
+# ─────────────────── 6. 報告:附上結構,不符時標出對應的結構條目(#56 第 5 項) ───────────────────
+
+_STRUCT = ["類別 cashin:op_code in ['OP01'];amount gt 1000", "指標 total:sum cashin",
+           "分支 1:total ≥ 500000", "時間窗:tx_time 半開區間 [@start_date, @end_date)"]
+
+
+@pytest.mark.parametrize("note,want", [
+    ("只違反 cashin.amount gt 1000 的一筆", ["類別 cashin:op_code in ['OP01'];amount gt 1000"]),
+    ("total=499999.99@B1", ["指標 total:sum cashin", "分支 1:total ≥ 500000"]),
+    ("時間窗終點(不算進去)", ["時間窗:tx_time 半開區間 [@start_date, @end_date)"]),
+    ("free-r", []),
+])
+def test_案例標籤對到結構條目(note, want):
+    assert spec_struct.related_lines(_STRUCT, note) == want
+
+
+def _run_exec(monkeypatch, plan, mismatch_ids=()):
+    async def gen(cfg, code, text, profile_name=None):
+        return plan, [], []
+
+    def execute(sql, plan_):
+        results = [{"case_id": c["case_id"], "condition_id": c["condition_id"], "ok": True,
+                    "expect_flagged": c["expect_flagged"], "actual_flagged": c["expect_flagged"]}
+                   for c in plan_["cases"]]
+        mm = []
+        for r, c in zip(results, plan_["cases"]):
+            if c["case_id"] in mismatch_ids:
+                r["ok"], r["actual_flagged"] = False, not c["expect_flagged"]
+                mm.append({**r, "direction": c["direction"], "note": c["note"], "rows": c["rows"]})
+        return {"engine": "stub", "sandbox_error": None, "testdata_error": None, "sql_error": None,
+                "case_results": results, "mismatches": mm}
+
+    async def arbitrate(cfg, spec_text, sql, mm, profile_name=None):
+        return {"who_is_wrong": "sql", "reason": "SQL 把含門檻寫成不含"}
+    monkeypatch.setattr(spec_exec, "generate_cases", gen)
+    monkeypatch.setattr(spec_exec, "execute_cases", execute)
+    monkeypatch.setattr(spec_exec, "arbitrate", arbitrate)
+    mr = {"files": [{"path": "sql/rules/r140.sql", "full_content": "SELECT 1",
+                     "diff": "@@ -1 +1 @@\n+SELECT 1"}]}
+    return asyncio.run(spec_exec.run_spec_exec(None, None, mr, "R-140", R140_SPEC))
+
+
+def test_執行驗證的結果附上這次用的結構(monkeypatch):
+    plan, _ = spec_struct.build_plan(spec_struct.norm_ir(copy.deepcopy(EXAMPLE_R140)), R140_SPEC)
+    r = _run_exec(monkeypatch, plan)
+    assert r["generation"] == spec_struct.GENERATION_STRUCTURE and r["structure"] == plan["structure"]
+
+
+def test_退回原本的做法時附上原因(monkeypatch):
+    r = _run_exec(monkeypatch, {**_MODEL_PLAN, "structure_skipped": "規格放不進結構:要 join"})
+    assert r["structure_skipped"] == "規格放不進結構:要 join" and "generation" not in r
+
+
+def test_結構路徑不符時標出對應的結構條目(monkeypatch):
+    plan, _ = spec_struct.build_plan(spec_struct.norm_ir(copy.deepcopy(EXAMPLE_R140)), R140_SPEC)
+    edge = next(c for c in plan["cases"] if c["note"].startswith("total=500000"))
+    r = _run_exec(monkeypatch, plan, mismatch_ids={edge["case_id"]})
+    [f] = [f for f in r["findings"] if f["title"] == "執行驗證失敗:實作與規格行為不符"]
+    assert "對應結構:" in f["detail"] and "分支 1:total ≥ 500000" in f["detail"]

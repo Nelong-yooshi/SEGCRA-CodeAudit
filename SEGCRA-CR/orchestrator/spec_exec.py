@@ -2366,6 +2366,8 @@ async def run_spec_exec(cfg: Config, hub, mr: dict,
         plan, coverage_gaps, malformed = await generate_cases(cfg, spec_code, spec_text)
     finally:
         _leave(STAGE_GENERATE, _t)
+    # 生成方式與結構(結構路徑時)原樣附進結果:報告看得到這次用的結構,不符時才判讀得了
+    struct_info = spec_struct.plan_audit(plan)
     dropped_cases += [{"case_id": (d.get("case") or {}).get("case_id", "?"),
                        "by": "shape-check", "reason": d["reason"]} for d in malformed]
     if not plan["cases"] and (plan.get("timed_out") or plan.get("call_failed")):
@@ -2374,7 +2376,7 @@ async def run_spec_exec(cfg: Config, hub, mr: dict,
         findings.append(_unfinished(path, STAGE_GENERATE_NAME, why,
                                     None if plan.get("timed_out")
                                     else f"[{STAGE_GENERATE_NAME}] 審查未完整(模型呼叫失敗)"))
-        return {"passed": False, "spec_code": spec_code,
+        return {**struct_info, "passed": False, "spec_code": spec_code,
                 "conditions": plan["conditions"], "coverage_gaps": coverage_gaps,
                 "case_results": [], "dropped_cases": dropped_cases,
                 "stage_seconds": stage_seconds, "findings": findings}
@@ -2382,7 +2384,7 @@ async def run_spec_exec(cfg: Config, hub, mr: dict,
         findings.append(_finding(path, "major", "執行驗證無法完成(測資生成失敗)",
                                  "測資生成 agent 未能產出任何合法案例:" +
                                  "; ".join(coverage_gaps) + "。無法自動驗證,需人工執行驗證。"))
-        return {"passed": False, "spec_code": spec_code,
+        return {**struct_info, "passed": False, "spec_code": spec_code,
                 "conditions": plan["conditions"], "coverage_gaps": coverage_gaps,
                 "case_results": [], "dropped_cases": dropped_cases,
                 "stage_seconds": stage_seconds, "findings": findings}
@@ -2401,7 +2403,7 @@ async def run_spec_exec(cfg: Config, hub, mr: dict,
         findings.append(_finding(path, "major", "執行驗證無法完成(表名無法對應沙盒的測資)",
                                  f"{ex['table_error']}。未經執行驗證,本 MR 不得自動放行。",
                                  "請人工依核定規格核對實作邏輯。"))
-        return {"passed": False, "spec_code": spec_code, "engine": ex["engine"],
+        return {**struct_info, "passed": False, "spec_code": spec_code, "engine": ex["engine"],
                 "conditions": plan["conditions"], "coverage_gaps": coverage_gaps,
                 "case_results": [], "dropped_cases": dropped_cases,
                 "table_error": ex["table_error"],
@@ -2414,7 +2416,7 @@ async def run_spec_exec(cfg: Config, hub, mr: dict,
                                     "但未經執行驗證,本 MR 不得自動放行。",
                                     "啟動沙盒(scripts/sandbox.sh start)後重新觸發審查。"),
                          "stage": STAGE_SANDBOX_NAME})
-        return {"passed": False, "spec_code": spec_code, "engine": ex["engine"],
+        return {**struct_info, "passed": False, "spec_code": spec_code, "engine": ex["engine"],
                 "conditions": plan["conditions"], "coverage_gaps": coverage_gaps,
                 "case_results": [], "dropped_cases": dropped_cases,
                 "stage_seconds": stage_seconds, "findings": findings}
@@ -2422,7 +2424,7 @@ async def run_spec_exec(cfg: Config, hub, mr: dict,
         findings.append(_finding(path, "major", "執行驗證無法完成(測資無法建置)",
                                  f"測資生成 agent 產出的 schema/資料無法建置:"
                                  f"{ex['testdata_error']}。需人工執行驗證。"))
-        return {"passed": False, "spec_code": spec_code, "engine": ex["engine"],
+        return {**struct_info, "passed": False, "spec_code": spec_code, "engine": ex["engine"],
                 "conditions": plan["conditions"],
                 "coverage_gaps": coverage_gaps + _unrun_gaps(plan, ex["case_results"]),
                 "case_results": ex["case_results"], "dropped_cases": dropped_cases,
@@ -2431,7 +2433,7 @@ async def run_spec_exec(cfg: Config, hub, mr: dict,
         findings.append(_finding(path, "major", "執行驗證:SQL 無法在測資上執行",
                                  f"執行錯誤(語法/欄位):{ex['sql_error']}",
                                  "修正 SQL 使其可依規格的資料表定義在 MS SQL 上執行。"))
-        return {"passed": False, "spec_code": spec_code, "engine": ex["engine"],
+        return {**struct_info, "passed": False, "spec_code": spec_code, "engine": ex["engine"],
                 "conditions": plan["conditions"],
                 "coverage_gaps": coverage_gaps + _unrun_gaps(plan, ex["case_results"]),
                 "case_results": ex["case_results"], "dropped_cases": dropped_cases,
@@ -2492,10 +2494,15 @@ async def run_spec_exec(cfg: Config, hub, mr: dict,
 
     coverage_gaps, passed = gaps_and_passed(plan, ex, coverage_gaps, sql_faults)
     if sql_faults:
+        def _related(f):
+            # 結構路徑:附上這個案例對應的結構條目(結構讀錯還是 SQL 寫錯,看的人才分得出)
+            lines = spec_struct.related_lines(struct_info.get("structure"), f.get("note", ""))
+            return f"(對應結構:{';'.join(lines)})" if lines else ""
         detail = ";".join(
             f"案例 {f['case_id']}({f.get('note','')}):預期"
             f"{'命中' if f['expect_flagged'] else '不命中'}、實際"
             f"{'命中' if f['actual_flagged'] else '未命中'} — {f['arbiter_reason'][:150]}"
+            + _related(f)
             for f in sql_faults)
         if stand_ins:
             names = "、".join(str(n) for n in list(stand_ins)[:10])
@@ -2526,7 +2533,7 @@ async def run_spec_exec(cfg: Config, hub, mr: dict,
                                  f"兩種情況,以及門檻邊界值;再於沙盒實際編譯執行。"
                                  f"執行本身是確定性的,但測資與驗證出自模型,AI 可能有幻覺。"))
     prog["stage"] = None        # 跑完了,沒有「卡在哪裡」這件事
-    return {"passed": passed, "spec_code": spec_code, "engine": ex["engine"],
+    return {**struct_info, "passed": passed, "spec_code": spec_code, "engine": ex["engine"],
             "executed_file": executed_file,
             "conditions": plan["conditions"], "coverage_gaps": coverage_gaps,
             "case_results": ex["case_results"], "dropped_cases": dropped_cases,

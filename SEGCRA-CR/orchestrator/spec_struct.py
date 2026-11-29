@@ -1075,6 +1075,37 @@ def describe(ir: dict) -> list[str]:
     return lines
 
 
+_LABEL_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+
+
+def related_lines(structure: list, note: str) -> list[str]:
+    """案例標籤對應的結構條目(白話寫法裡的那幾行):執行驗證不符時附在 finding 上,看的人才分得出
+    是結構讀錯(例如把「含」讀成「不含」)還是 SQL 寫錯。
+
+    標籤裡出現的類別名、指標名(`cashin.op_code`、`total@B1`)對到「類別 X」「指標 X」;`@B1`、
+    `B1-` 對到「分支 1」;寫到時間窗的對到「時間窗」那行。對不到的回空清單。"""
+    if not isinstance(note, str) or not isinstance(structure, list):
+        return []
+    names = set(_LABEL_NAME.findall(note))
+    branches = set(re.findall(r"B(\w+)", note))
+    out = []
+    for line in structure:
+        if not isinstance(line, str):
+            continue
+        head, _, _ = line.partition(":")
+        kind, _, name = head.partition(" ")
+        if ((kind in ("類別", "指標") and name in names)
+                or (kind == "分支" and name in branches)
+                or (head.startswith("時間窗") and "時間窗" in note)):
+            out.append(line)
+    return out
+
+
+def plan_audit(plan: dict) -> dict:
+    """測資計畫的生成方式與結構,原樣附進執行驗證的結果(報告的 _spec_exec)。"""
+    return {k: plan[k] for k in ("generation", "structure", "structure_skipped") if k in plan}
+
+
 def build_plan(ir: dict, spec_text: str) -> tuple[dict, list[str]]:
     """結構 → spec_exec 的測資計畫與覆蓋缺口。預期值由 evaluate 照結構算,不問模型。"""
     g, cases, missed = generate(ir, seed_for(spec_text))

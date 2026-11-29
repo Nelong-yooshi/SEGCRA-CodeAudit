@@ -5421,31 +5421,17 @@ MUTANTS.update({
     # 執行中止後,沒跑到的案例必須列入覆蓋缺口。少了它,報告會顯示「跑了 N 個
     # 案例、零缺口」,讀起來像全覆蓋,實際上多數案例根本沒執行——而 coverage_gaps
     # 正是人用來判斷「這次到底驗了多少」的欄位。兩個早退點各一個突變點。
-    "執行中止:SQL 錯時沒跑到的案例不算缺口": (S,
-        '"執行錯誤(語法/欄位):{ex[\'sql_error\']}",' + NL
-        + '                                 "修正 SQL 使其可依規格的資料表定義在 MS SQL 上執行。"))' + NL
-        + '        return {"passed": False, "spec_code": spec_code, "engine": ex["engine"],' + NL
-        + '                "conditions": plan["conditions"],' + NL
-        + '                "coverage_gaps": coverage_gaps + _unrun_gaps(plan, ex["case_results"]),',
-        '"執行錯誤(語法/欄位):{ex[\'sql_error\']}",' + NL
-        + '                                 "修正 SQL 使其可依規格的資料表定義在 MS SQL 上執行。"))' + NL
-        + '        return {"passed": False, "spec_code": spec_code, "engine": ex["engine"],' + NL
-        + '                "conditions": plan["conditions"],' + NL
-        + '                "coverage_gaps": coverage_gaps,'),
+    '執行中止:SQL 錯時沒跑到的案例不算缺口': ('spec_exec.py',
+        '"執行錯誤(語法/欄位):{ex[\'sql_error\']}",\n                                 "修正 SQL 使其可依規格的資料表定義在 MS SQL 上執行。"))\n        return {**struct_info, "passed": False, "spec_code": spec_code, "engine": ex["engine"],\n                "conditions": plan["conditions"],\n                "coverage_gaps": coverage_gaps + _unrun_gaps(plan, ex["case_results"]),',
+        '"執行錯誤(語法/欄位):{ex[\'sql_error\']}",\n                                 "修正 SQL 使其可依規格的資料表定義在 MS SQL 上執行。"))\n        return {**struct_info, "passed": False, "spec_code": spec_code, "engine": ex["engine"],\n                "conditions": plan["conditions"],\n                "coverage_gaps": coverage_gaps,'),
     # 截斷偵測:被 max_tokens 硬切的 JSON 會被 json-repair 修補成合法物件,
     # 形狀檢查只看得到「案例比較少」。拿掉這一關,殘骸會被當成正常結果收下。
     "測資:不理會輸出不完整(殘骸/沒回報當結果收下)": (S,
         '        if output_completeness(meta, profile.max_output_tokens) != "complete":',
         "        if False:"),
-    "執行中止:測資建不起來時沒跑到的案例不算缺口": (S,
-        'f"{ex[\'testdata_error\']}。需人工執行驗證。"))' + NL
-        + '        return {"passed": False, "spec_code": spec_code, "engine": ex["engine"],' + NL
-        + '                "conditions": plan["conditions"],' + NL
-        + '                "coverage_gaps": coverage_gaps + _unrun_gaps(plan, ex["case_results"]),',
-        'f"{ex[\'testdata_error\']}。需人工執行驗證。"))' + NL
-        + '        return {"passed": False, "spec_code": spec_code, "engine": ex["engine"],' + NL
-        + '                "conditions": plan["conditions"],' + NL
-        + '                "coverage_gaps": coverage_gaps,'),
+    '執行中止:測資建不起來時沒跑到的案例不算缺口': ('spec_exec.py',
+        'f"{ex[\'testdata_error\']}。需人工執行驗證。"))\n        return {**struct_info, "passed": False, "spec_code": spec_code, "engine": ex["engine"],\n                "conditions": plan["conditions"],\n                "coverage_gaps": coverage_gaps + _unrun_gaps(plan, ex["case_results"]),',
+        'f"{ex[\'testdata_error\']}。需人工執行驗證。"))\n        return {**struct_info, "passed": False, "spec_code": spec_code, "engine": ex["engine"],\n                "conditions": plan["conditions"],\n                "coverage_gaps": coverage_gaps,'),
 })
 
 
@@ -7859,6 +7845,23 @@ MUTANTS.update({
  '接線:結構路徑的案例照樣做標籤檢查': ("spec_exec.py",
      '                if plan.get("generation") == spec_struct.GENERATION_STRUCTURE:\n                    # 結構路徑',
      '                if False:\n                    # 結構路徑'),
+})
+
+
+# ---- #56 第 5 項:報告附上結構,不符時標出對應的結構條目
+MUTANTS.update({
+ '結構報告:不附生成方式與結構': ("spec_struct.py",
+     '    return {k: plan[k] for k in ("generation", "structure", "structure_skipped") if k in plan}',
+     '    return {}'),
+ '結構報告:不符時不附對應的結構條目': ("spec_exec.py",
+     '            return f"(對應結構:{\';\'.join(lines)})" if lines else ""',
+     '            return ""'),
+ '結構報告:分支編號對不到': ("spec_struct.py",
+     '                or (kind == "分支" and name in branches)',
+     '                or False'),
+ '結構報告:時間窗對不到': ("spec_struct.py",
+     '                or (head.startswith("時間窗") and "時間窗" in note)):',
+     '                ):'),
 })
 
 if __name__ == "__main__":
