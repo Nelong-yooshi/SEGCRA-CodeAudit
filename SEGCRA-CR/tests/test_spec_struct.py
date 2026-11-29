@@ -571,3 +571,16 @@ def test_組合的取捨附進報告_形狀檢查也留著():
     plan, _ = spec_struct.build_plan(spec_struct.norm_ir(copy.deepcopy(EXAMPLE_RM1)), RM1_SPEC)
     assert spec_struct.plan_audit(plan)["combinations"] == plan["combinations"]
     assert spec_exec._shape_check(copy.deepcopy(plan))[0]["combinations"] == plan["combinations"]
+
+
+def test_金額先取整時_資料與門檻邊界都是整數():
+    """取整之後 49999.99 這種邊界不會出現:邊界要是 49999、100001,資料也照整數產生,
+    不然取整模式的門檻邊界全部產生不出來(變成一堆覆蓋缺口)。"""
+    ir = spec_struct.norm_ir({**copy.deepcopy(EXAMPLE_RM1), "amount_cast_int": True})
+    plan, gaps = spec_struct.build_plan(ir, RM1_SPEC)
+    amounts = [r[7] for c in plan["cases"] for r in c["rows"] if r[0] == "txn_log_net"]
+    assert amounts and all("." not in str(a) or str(a).endswith(".00") or Decimal(str(a)) == int(Decimal(str(a)))
+                           for a in amounts)
+    _, gaps_dec = spec_struct.build_plan(spec_struct.norm_ir(copy.deepcopy(EXAMPLE_RM1)), RM1_SPEC)
+    assert len(gaps) <= len(gaps_dec), (gaps, gaps_dec)
+    assert any(c["note"].startswith("kiosk_outbound_amt=49999@") for c in plan["cases"])

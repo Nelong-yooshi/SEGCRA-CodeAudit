@@ -7901,5 +7901,11 @@ MUTANTS.update({
      '    pass'),
 })
 
+MUTANTS.update({
+ '取整:金額取整時照樣用資料表的小數位數產生': ("spec_struct.py",
+     '        if ir.get("amount_cast_int"):\n            # 金額先取整再比',
+     '        if False:\n            # 金額先取整再比'),
+})
+
 if __name__ == "__main__":
     sys.exit(main())

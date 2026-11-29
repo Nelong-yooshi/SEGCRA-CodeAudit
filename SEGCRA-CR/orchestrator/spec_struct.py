@@ -277,7 +277,11 @@ class Gen:
         self.n = 0
         self.seq = 0
         self.types = ddl_columns(ir["ddl"][0])
-        if "amount_decimals" not in ir:
+        if ir.get("amount_cast_int"):
+            # 金額先取整再比:門檻邊界要是取整之後真的會出現的值(49999、100001),資料也照整數產生。
+            # 照資料表的小數位數產生的話,邊界是 49999.99 這種取整後不存在的值,全部產生不出來
+            ir["amount_decimals"] = 0
+        elif "amount_decimals" not in ir:
             m = re.search(r"DECIMAL\(\s*\d+\s*,\s*(\d+)\s*\)",
                           self.types.get(ir.get("amount_col", "amount"), ""))
             ir["amount_decimals"] = int(m.group(1)) if m else 0
