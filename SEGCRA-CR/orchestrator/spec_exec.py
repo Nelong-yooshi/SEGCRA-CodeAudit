@@ -2204,6 +2204,156 @@ def _with_spec_ddl(plan: dict, spec_text: str) -> dict:
     return {**plan, "schema_ddl": list(plan.get("schema_ddl") or []) + extra}
 
 
+# ------------------------------------------------------------------ 拉鏈表(snapshot)的測資
+# 測資日期:審查時日期變數一律給 WIN_START(見 upstream_tables.TEST_DATE)
+_SNAP_FORMATS = ("%Y-%m-%d %H:%M:%S.%f", "%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S.%f",
+                 "%Y-%m-%dT%H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%dT%H:%M", "%Y-%m-%d")
+MAX_SCD_ID = 32           # dbt-sqlserver 的 dbt_scd_id 是 VARCHAR(32)
+
+
+def _snap_time(v):
+    """拉鏈表的時間欄位 → datetime;NULL 回 None;看不懂丟 ValueError。"""
+    if v is None:
+        return None
+    if not isinstance(v, str):
+        raise ValueError(repr(v))
+    s = v.strip()
+    for fmt in _SNAP_FORMATS:
+        try:
+            return datetime.strptime(s, fmt)
+        except ValueError:
+            continue
+    raise ValueError(repr(v))
+
+
+def _table_key(name) -> str:
+    return str(name).strip().split(".")[-1].strip("[]").lower()
+
+
+def _snapshot_rows(case: dict, table: str, cols: list[str]) -> list[dict]:
+    """案例裡某張拉鏈表的資料列,照欄位名稱對成 dict。"""
+    out = []
+    for r in case.get("rows") or []:
+        if isinstance(r, list) and r and _table_key(r[0]) == table:
+            out.append({c.lower(): (r[i + 1] if i + 1 < len(r) else None) for i, c in enumerate(cols)})
+    return out
+
+
+def _snapshot_case_problem(rows: list[dict], snap: dict, day: datetime) -> str | None:
+    """一個案例裡一張拉鏈表的資料,不是真的 snapshot 會產生的樣子時回原因(哪個 key、違反哪一條)。"""
+    table, key = snap["table"], (snap.get("unique_key") or "").lower() or None
+    upd = (snap.get("updated_at") or "").lower() or None
+    timestamp = snap.get("strategy") == "timestamp"
+    seen_ids = set()
+    parsed = []
+    for r in rows:
+        k = r.get(key) if key else None
+        who = f"拉鏈表 {table}" + (f" 的 key {k!r}" if key else "")
+        sid = r.get("dbt_scd_id")
+        if not isinstance(sid, str) or not sid.strip():
+            return f"{who}:dbt_scd_id 是空的"
+        if len(sid) > MAX_SCD_ID:
+            return f"{who}:dbt_scd_id 超過 {MAX_SCD_ID} 個字"
+        if sid in seen_ids:
+            return f"{who}:dbt_scd_id 重複"
+        seen_ids.add(sid)
+        try:
+            vf, vt = _snap_time(r.get("dbt_valid_from")), _snap_time(r.get("dbt_valid_to"))
+            ua = _snap_time(r.get("dbt_updated_at"))
+            src = _snap_time(r.get(upd)) if (timestamp and upd) else None
+        except ValueError:
+            return f"{who}:管理欄位的時間看不懂"
+        if vf is None:
+            return f"{who}:dbt_valid_from 是空的"
+        if ua != vf:
+            return f"{who}:dbt_updated_at 跟 dbt_valid_from 不同"
+        if timestamp and upd and src != vf:
+            return f"{who}:timestamp 的 dbt_valid_from 跟 {upd} 不同"
+        if vt is not None and not vf < vt:
+            return f"{who}:dbt_valid_from 不早於 dbt_valid_to"
+        parsed.append((k, vf, vt))
+    if key:
+        by_key: dict = {}
+        for k, vf, vt in parsed:
+            by_key.setdefault(k, []).append((vf, vt))
+        for k, vs in by_key.items():
+            if sum(1 for _, vt in vs if vt is None) > 1:
+                return f"拉鏈表 {table} 的 key {k!r}:不只一列 dbt_valid_to 是 NULL"
+            vs.sort(key=lambda x: x[0])
+            for (_vf1, vt1), (vf2, _vt2) in zip(vs, vs[1:]):
+                if vt1 is None or vt1 > vf2:
+                    return f"拉鏈表 {table} 的 key {k!r}:版本的時間重疊"
+    return None
+
+
+def _effective(vf, vt, day: datetime) -> bool:
+    return vf <= day and (vt is None or vt > day)
+
+
+def _snapshot_checks(plan: dict, snaps, day: datetime) -> tuple[dict, list[dict], list[str]]:
+    """讀 snapshot 的規則,拉鏈表的測資由程式檢查(不靠模型)。回傳 (留下的計畫, 剔除的, 缺口)。
+
+    真模型產生的拉鏈表常見三種問題(review 的實測要求):版本沒涵蓋測資日期(正確的 SQL 也撈不到)、
+    沒有舊版本(取版本的條件寫錯也驗不出來)、管理欄位不是 snapshot 會產生的樣子。
+      1. 讓規則命中的案例,每張拉鏈表要有一列在測資日期有效的版本(dbt_valid_from ≤ 測資日期,
+         dbt_valid_to 是 NULL 或晚於測資日期);沒有就剔除。
+      2. 整組案例裡至少一個 key 同時有測資日期有效的版本與已結束的舊版本(dbt_valid_to ≤ 測資日期);
+         沒有就列缺口「沒驗到取版本的條件」。
+      3. 同一個 key 最多一列 dbt_valid_to 是 NULL;4. 版本時間不重疊;6. dbt_updated_at 等於
+         dbt_valid_from,timestamp 的 dbt_valid_from 等於 updated_at 那一欄;7. dbt_scd_id 有值、不超過
+         32 個字、不重複:不符合就剔除,寫明哪個 key、哪一條。
+      5. unique_key 認不出來時不猜,列缺口寫明原因(1、6、7 照樣檢查,2–4 要 key 的不做)。
+    剔除的案例跟 _empty_read_misses 一樣不執行、不交給仲裁,列進覆蓋缺口。"""
+    cols_by_table = _ddl_columns(plan.get("schema_ddl") or [])
+    snaps = [s for s in snaps if isinstance(s, dict) and _table_key(s.get("table", "")) in cols_by_table]
+    if not snaps:
+        return plan, [], []
+    gaps, dropped, kept = [], [], []
+    for s in snaps:
+        if not s.get("unique_key"):
+            gaps.append(f"拉鏈表 {s['table']}:{s.get('key_reason') or 'unique_key 認不出來'},"
+                        "沒驗到取版本的條件")
+    has_old = {_table_key(s["table"]): False for s in snaps if s.get("unique_key")}
+    for case in plan.get("cases") or []:
+        problem = None
+        rows_by = {}
+        for s in snaps:
+            table = _table_key(s["table"])
+            cols = [c["name"] for c in cols_by_table[table]]
+            rows = _snapshot_rows(case, table, cols)
+            rows_by[table] = (s, rows)
+            problem = _snapshot_case_problem(rows, {**s, "table": table}, day)
+            if problem:
+                break
+            if case.get("expect_flagged") and not any(
+                    _effective(_snap_time(r.get("dbt_valid_from")), _snap_time(r.get("dbt_valid_to")), day)
+                    for r in rows):
+                problem = f"拉鏈表 {table} 沒有在測資日期有效的版本"
+                break
+        if problem:
+            dropped.append({"case_id": case.get("case_id", "?"), "by": "snapshot-check",
+                            "reason": problem})
+            gaps.append(f"案例 {case.get('case_id', '?')}(條件 {case.get('condition_id')} "
+                        f"{case.get('direction')} 向)剔除:{problem},該向未驗證")
+            continue
+        kept.append(case)
+        for table, (s, rows) in rows_by.items():
+            if table not in has_old:
+                continue
+            key = s["unique_key"].lower()
+            eff = {r.get(key) for r in rows if _effective(_snap_time(r.get("dbt_valid_from")),
+                                                          _snap_time(r.get("dbt_valid_to")), day)}
+            old = {r.get(key) for r in rows
+                   if _snap_time(r.get("dbt_valid_to")) is not None and _snap_time(r.get("dbt_valid_to")) <= day}
+            if eff & old:
+                has_old[table] = True
+    for table, ok in has_old.items():
+        if not ok:
+            gaps.append(f"拉鏈表 {table} 沒有舊版本(同一個 key 沒有在測資日期之前結束的版本),"
+                        "沒驗到取版本的條件")
+    return {**plan, "cases": kept}, dropped, gaps
+
+
 def _required_tables(sql: str, plan: dict) -> set[str]:
     """規則要輸出一列時**一定要有資料**的測資表(小寫):最外層查詢的 FROM 與 INNER / CROSS JOIN 讀的表,
     讀的是 CTE 或子查詢時照同樣的規則往裡找。
@@ -2279,13 +2429,16 @@ async def run_spec_exec(cfg: Config, hub, mr: dict,
                         spec_text: str | None = None,
                         progress: dict | None = None,
                         deadline: float | None = None,
-                        stand_ins: tuple = ()) -> dict:
+                        stand_ins: tuple = (), snapshots: tuple = ()) -> dict:
     """執行驗證主流程。spec_code/spec_text 可由 pipeline 先找好傳入(避免重找)。
 
     `stand_ins`:執行的是展開後的 dbt model,ref() 指向的上游 model 由規格的測資表代替時,那些
     上游的名稱。這時案例不符不算 SQL 錯:規格的條件可能是在上游做的(上游過濾、這個 model 只
     SELECT),測資直接放進上游的表,「不應命中」的資料列會被原樣輸出;仲裁看不到上游,判 `sql`
     也一樣。記成待驗證、寫出由測資代替的上游。通過照舊。
+
+    `snapshots`:要驗的 model 直接讀的 snapshot(拉鏈表)紀錄({table, unique_key, key_reason, strategy,
+    updated_at},見 upstream_tables)。有的話拉鏈表的測資先由程式檢查(_snapshot_checks)。
 
     `progress` 給定時,逐階段寫進去({"stage": 現在在哪個階段, "seconds": {階段: 秒}}),
     **外層逾時中止時才看得出是卡在哪一個階段**(逾時是外層丟的,它看不到裡面)。
@@ -2392,6 +2545,12 @@ async def run_spec_exec(cfg: Config, hub, mr: dict,
         plan = _with_spec_ddl(plan, spec_text)
     dropped_cases += [{"case_id": (d.get("case") or {}).get("case_id", "?"),
                        "by": "shape-check", "reason": d["reason"]} for d in malformed]
+    if snapshots:
+        # 讀 snapshot 的規則:拉鏈表的測資由程式檢查(見 _snapshot_checks),不符合的不執行
+        plan, snap_dropped, snap_gaps = _snapshot_checks(
+            plan, snapshots, datetime.strptime(WIN_START, "%Y-%m-%d"))
+        dropped_cases += snap_dropped
+        coverage_gaps = list(coverage_gaps) + snap_gaps
     if not plan["cases"] and (plan.get("timed_out") or plan.get("call_failed")):
         why = ("測資生成的模型呼叫逾時,或剩的時間不夠再送一次" if plan.get("timed_out")
                else "測資生成的模型呼叫每一次都失敗(連不上、端點錯誤或拒絕請求),沒有任何輸出")

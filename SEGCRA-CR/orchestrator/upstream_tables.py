@@ -35,7 +35,7 @@ import yaml
 from sqlglot import exp
 
 from . import table_defs
-from .dbt_exec import _tables_section, spec_tables, upstream_refs
+from .dbt_exec import RUN_STARTED_AT_UNVERIFIED, _tables_section, spec_tables, upstream_refs
 from .dbt_render import model_alias
 from toolbox.sqltools import DIALECT
 
@@ -72,6 +72,9 @@ class Snapshot:
     table: str = ""                      # 表名:設了固定的 alias 是 alias,否則是區塊名稱
     updated_at: str | None = None        # 管理欄位的型別跟著它;None 表示用 snapshot_get_time()
     reason: str | None = None            # 表名或管理欄位無法確定的原因
+    strategy: str | None = None          # timestamp / check(合併過各層設定)
+    unique_key: str | None = None        # 單一欄位名稱;清單、運算式、沒設定時是 None
+    key_reason: str | None = None        # unique_key 認不出來的原因(測資檢查列成缺口)
 
 
 @dataclass
@@ -80,6 +83,9 @@ class UpstreamResult:
     tables: list = field(default_factory=list)       # [{"name", "table", "kind", "file", "columns"}]
     snapshots: tuple = ()                            # 建出來、表名確定的 snapshot(展開時要帶)
     reason: str | None = None
+    # model 本身不能執行驗證的原因(用到 run_started_at、增量、同名 macro):推上游時就知道了,
+    # 之後展開會先撞到「上游的表不在規格裡」,那個說法是錯的,所以帶著這個原因給管線用
+    blocked: str | None = None
 
 
 # ------------------------------------------------------------------ snapshot
@@ -213,6 +219,23 @@ def _folders(path: str, paths: tuple) -> list:
     return []
 
 
+def _model_blocked(why: str) -> bool:
+    """upstream_refs 回的原因是 model 本身不能執行驗證(不是展開失敗)。"""
+    return (why == RUN_STARTED_AT_UNVERIFIED or why.startswith("增量 model")
+            or "同名的 macro" in why)
+
+
+def _unique_key(value) -> tuple[str | None, str | None]:
+    """snapshot 的 unique_key → (欄位名稱, 認不出來的原因)。只認單一欄位名稱,其他不猜。"""
+    if value is None:
+        return None, "snapshot 沒有設定 unique_key"
+    if isinstance(value, str) and _IDENT.fullmatch(value.strip()):
+        return value.strip(), None
+    if isinstance(value, (list, tuple)):
+        return None, "snapshot 的 unique_key 是清單(多個欄位),拉鏈表的版本檢查還不支援"
+    return None, "snapshot 的 unique_key 是運算式,拉鏈表的版本檢查認不出是哪一欄"
+
+
 def find_snapshots(project) -> dict:
     """專案裡用 `{% snapshot %}` 區塊寫的 snapshot:{名稱: Snapshot}。同名的不只一個時記原因。
 
@@ -250,8 +273,11 @@ def find_snapshots(project) -> dict:
                 if reason is None and alias is not None and not (isinstance(alias, str)
                                                                  and _IDENT.fullmatch(table)):
                     reason = "snapshot 的 alias 不是固定的表名"
+            key, key_reason = (None, None) if unreadable else _unique_key(merged.get("unique_key"))
             out[name] = Snapshot(name, path, body=body, table=table if not unreadable else name,
-                                 updated_at=updated_at, reason=reason)
+                                 updated_at=updated_at, reason=reason,
+                                 strategy=None if unreadable else merged.get("strategy"),
+                                 unique_key=key, key_reason=key_reason)
     return out
 
 
@@ -438,13 +464,42 @@ def _trim(columns: list, words: set, star: bool) -> tuple[list, list]:
     return kept, [c for c, _ in columns if c.lower() not in words]
 
 
+# 測資日期:審查時日期變數一律給這天(跟 spec_exec.WIN_START 同一天,tests 鎖住兩邊一致)
+TEST_DATE = "2026-06-01"
 # 給測資生成的上游說明(補在規格最後一段):每張上游的定義、整段的字元上限
 MAX_DEFINITION_CHARS = 1500
 MAX_CONTEXT_CHARS = 6000
 CONTEXT_HEADING = "## 執行驗證的上游表說明(程式補上,不是需求)"
 
 
-def _context_section(reads: list, defs: list) -> str:
+def _snapshot_notes(snaps: list, reads_valid_from: bool, test_date: str) -> list:
+    """拉鏈表(snapshot)測資的要求:對得上測資日期、要有舊版本、取版本的條件要驗得到。
+
+    snaps 是直接讀的 snapshot 紀錄;reads_valid_from 是要驗的 model 自己有沒有讀 dbt_valid_from
+    (有的話是「取某個日期當時有效的版本」,要多一個「日期之後才開始的版本」的案例)。"""
+    if not snaps:
+        return []
+    names = "、".join(s["table"] for s in snaps)
+    keys = "、".join(f"{s['table']} 依 {s['unique_key']}" for s in snaps if s.get("unique_key"))
+    lines = ["", f"拉鏈表(dbt snapshot):{names}。每列是某個{'(' + keys + ')' if keys else ' key'}在一段時間"
+             "有效的版本,dbt_valid_from 是開始、dbt_valid_to 是結束(NULL 是目前版本)。",
+             f"- 測資日期是 {test_date}:在這天有效的版本,dbt_valid_from 不晚於這天"
+             f"({test_date} 00:00:00 或更早),dbt_valid_to 是 NULL 或晚於這天。",
+             "- 讓規則命中的案例,同一個 key 要有一列在測資日期有效的版本,另外再放一列在測資日期之前就"
+             "結束的舊版本,舊版本的值不符合規則的條件(預期照樣命中)。",
+             "- 至少放一個案例:同一個 key,在測資日期之前結束的舊版本符合規則的條件,在測資日期有效的"
+             "版本不符合,預期不命中。"]
+    if reads_valid_from:
+        lines.append("- 再放一個案例:同一個 key 有一列在測資日期之後才開始的版本(dbt_valid_from 晚於"
+                     "測資日期)符合規則的條件,在測資日期有效的版本不符合,預期不命中。")
+    lines.append("- 同一個 key 的版本時間不重疊:舊版本的 dbt_valid_to 等於下一個版本的 dbt_valid_from;"
+                 "最多一列 dbt_valid_to 是 NULL;dbt_updated_at 等於 dbt_valid_from;dbt_scd_id 每列不同、"
+                 "不超過 32 個字。")
+    return lines
+
+
+def _context_section(reads: list, defs: list, snaps: list = (), reads_valid_from: bool = False,
+                     test_date: str = "") -> str:
     """給測資生成看的一段:要驗的 model 讀哪幾張表、直接讀的上游各自怎麼來、各表的資料要一致。
 
     測資生成只看得到規格與表結構。真模型實測時,它把資料放進看起來像明細的表,規則直接讀的加總表
@@ -455,7 +510,8 @@ def _context_section(reads: list, defs: list) -> str:
              "- 讓規則命中的案例,規則需要的每張表都要放到那筆資料。",
              "- 同一筆業務資料在各表要一致:下面是每張上游表怎麼從其他表算出來的,照它推算各表的值"
              "(例如加總表的金額要等於明細表的合計;snapshot 的 dbt_valid_to 是 NULL 的那列是目前有效的資料)。",
-             "- 下面的定義只說明表怎麼來,不是需求,不要拆成條件。", ""]
+             "- 下面的定義只說明表怎麼來,不是需求,不要拆成條件。",
+             *_snapshot_notes(list(snaps), reads_valid_from, test_date), ""]
     used = sum(len(x) for x in lines)
     for name, kind, sql in defs:
         body = sql.strip()
@@ -494,6 +550,8 @@ def build(path: str, source: str, spec_text: str, database: str, project_kwargs:
         for name, snap in snapshots.items():
             if snap.reason and isinstance(why, str) and why.endswith(f":{name}"):
                 return UpstreamResult(spec_text, reason=f"snapshot {name} 的表結構無法確定:{snap.reason}")
+        if isinstance(why, str) and _model_blocked(why):
+            return UpstreamResult(spec_text, reason=why, blocked=why)
         return result
     if not missing:
         return result                      # 規格裡已經有全部的上游
@@ -532,6 +590,10 @@ def build(path: str, source: str, spec_text: str, database: str, project_kwargs:
                 raise UpstreamError(f"上游 {name} 的表在沙盒建不出來({type(e).__name__})") from None
             entry = {"name": name, "table": table, "kind": kind, "file": file,
                      "columns": len(columns), "direct": name in direct, "dropped": []}
+            if kind == "snapshot":
+                snap = snapshots[name]
+                entry.update({"strategy": snap.strategy, "unique_key": snap.unique_key,
+                              "key_reason": snap.key_reason, "updated_at": snap.updated_at})
             if name in direct:
                 kept, entry["dropped"] = _trim(columns, target_words, star)
                 out_ddl.append(_ddl(table, kept))
@@ -545,6 +607,9 @@ def build(path: str, source: str, spec_text: str, database: str, project_kwargs:
     built = spec_tables(result.spec_text)
     reads = [built[k].split(".")[-1].strip("[]") for k in sorted(built) if k in target_words]
     defs = [(name, kind, sql) for name, _table, kind, _file, sql in order if name in direct]
-    result.spec_text = result.spec_text.rstrip("\n") + "\n\n" + _context_section(reads, defs)
+    snaps = [t for t in result.tables if t["kind"] == "snapshot" and t["direct"]]
+    reads_valid_from = "dbt_valid_from" in target_words
+    result.spec_text = result.spec_text.rstrip("\n") + "\n\n" + _context_section(
+        reads, defs, snaps, reads_valid_from, TEST_DATE)
     result.snapshots = tuple((t["name"], t["table"]) for t in result.tables if t["kind"] == "snapshot")
     return result

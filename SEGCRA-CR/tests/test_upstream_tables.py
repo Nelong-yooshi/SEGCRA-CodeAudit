@@ -691,3 +691,79 @@ def test_沒有推出上游時不附說明(in_process):
                         "amount DECIMAL(14,2));\nCREATE TABLE snap_acct(account_no INT, dbt_valid_to DATETIME2);")
     r = _build(FILES, spec=spec)
     assert upstream_tables.CONTEXT_HEADING not in r.spec_text
+
+
+# ─────────────────── 拉鏈表的測資(整條審查) ───────────────────
+
+def _snap_plan(old_version: bool):
+    """MART 讀 stg_a 與 snap_acct(timestamp、updated_at = tx_time)。"""
+    cur = "2026-05-20 00:00:00"
+    snap_rows = [["snap_acct", 1, cur, "s1", cur, cur, None]]
+    if old_version:
+        snap_rows.insert(0, ["snap_acct", 1, "2026-05-01 00:00:00", "s0", "2026-05-01 00:00:00",
+                             "2026-05-01 00:00:00", cur])
+    return {"schema_ddl": [], "conditions": [{"id": "C1", "desc": "金額達 100000"}],
+            "cases": [{"case_id": "C1-T", "condition_id": "C1", "direction": "true", "expect_flagged": True,
+                       "rows": [["stg_a", 1, 150000]] + snap_rows},
+                      {"case_id": "C1-F", "condition_id": "C1", "direction": "false", "expect_flagged": False,
+                       "rows": [["stg_a", 2, 99999]] + [[r[0], 2, r[2], r[3] + "x", *r[4:]] for r in snap_rows]}]}
+
+
+@pytest.mark.parametrize("old_version", [False, True])
+def test_整條審查_拉鏈表沒有舊版本時不會自動放行(run, monkeypatch, old_version):
+    monkeypatch.setattr(upstream_tables, "SandboxSession", FakeSession)
+
+    async def generate(cfg, code, text, profile_name=None):
+        return _snap_plan(old_version), [], []
+    monkeypatch.setattr(spec_exec, "generate_cases", generate)
+    report, _ = run(["models/mrt_BIG.sql"], {k: v for k, v in FILES.items()})
+    gaps = report["_spec_exec"]["coverage_gaps"]
+    if old_version:
+        assert not any("拉鏈表" in g for g in gaps)
+    else:
+        assert any("拉鏈表 snap_acct 沒有舊版本" in g for g in gaps)
+        assert report["_spec_exec"]["passed"] is False
+        assert report["decision"] != "auto_approved"
+
+
+def test_規則讀_dbt_valid_from_時說明多要一個之後才開始的版本(in_process):
+    mart = ("SELECT s.account_no FROM {{ ref('stg_a') }} s JOIN {{ ref('snap_acct') }} n "
+            "ON n.account_no = s.account_no WHERE '2026-06-01' >= n.dbt_valid_from AND s.amount >= 100000\n")
+    with_from = _build({**FILES, "models/mrt_BIG.sql": mart}).spec_text
+    assert "之後才開始的版本" in with_from and "測資日期是 2026-06-01" in with_from
+    assert "之後才開始的版本" not in _build(FILES).spec_text
+    assert "拉鏈表(dbt snapshot):snap_acct" in _build(FILES).spec_text
+
+
+SPLIT_MART = ("SELECT s.account_no FROM {{ ref('stg_a') }} s JOIN {{ ref('snap_acct') }} n "
+              "ON n.account_no = s.account_no WHERE "
+              "{% if run_started_at.strftime('%Y-%m-%d') == var('target_date', '2026-06-01') %}"
+              "n.dbt_valid_to IS NULL{% else %}'2026-06-01' >= n.dbt_valid_from{% endif %}"
+              " AND s.amount >= 100000\n")
+
+
+def test_用到_run_started_at_時_帶著真正的原因(in_process):
+    from orchestrator.dbt_exec import RUN_STARTED_AT_UNVERIFIED
+    r = _build({**FILES, "models/mrt_BIG.sql": SPLIT_MART})
+    assert r.blocked == RUN_STARTED_AT_UNVERIFIED and r.reason == RUN_STARTED_AT_UNVERIFIED
+    assert r.tables == []
+    assert _build(FILES).blocked is None
+
+
+def test_整條審查_用到_run_started_at_時記的原因是_run_started_at_不是缺表(run, monkeypatch):
+    from orchestrator.dbt_exec import RUN_STARTED_AT_UNVERIFIED
+    monkeypatch.setattr(upstream_tables, "SandboxSession", FakeSession)
+    report, sqls = run(["models/mrt_BIG.sql"], {**FILES, "models/mrt_BIG.sql": SPLIT_MART})
+    assert sqls == []
+    assert report["_dbt_exec"]["reason"] == RUN_STARTED_AT_UNVERIFIED
+    assert report["decision"] != "auto_approved"
+
+
+@pytest.mark.parametrize("why, want", [
+    ("model 用到 run_started_at,審查不知道排程時間跟資料日期的關係", True),
+    ("增量 model(呼叫了 is_incremental())的執行驗證尚未支援", True),
+    ("dbt 專案裡有 2 組同名的 macro,無法確定展開結果", True),
+    ("DbtRenderError: 規格的資料表定義沒有 ref() 指向的表:x", False),
+])
+def test_哪些原因是_model_本身不能驗(why, want):
+    assert upstream_tables._model_blocked(why) is want

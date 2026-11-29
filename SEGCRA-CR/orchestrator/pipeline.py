@@ -1047,12 +1047,12 @@ def _with_upstream_tables(exec_text, exec_mr: dict, dbt_ctx: DbtContext | None,
     if not result.tables and not result.reason:
         return exec_text, None
     return result.spec_text, {"tables": result.tables, "snapshots": list(result.snapshots),
-                              "reason": result.reason}
+                              "reason": result.reason, "blocked": result.blocked}
 
 
 def _dbt_exec_mr(exec_mr: dict, exec_text, spec_text, affected_specs: tuple[SpecForModels, ...],
                  dbt_ctx: DbtContext | None, dbt_cfg: dict | None,
-                 snapshots=()) -> tuple[dict, dict | None]:
+                 snapshots=(), blocked: str | None = None) -> tuple[dict, dict | None]:
     """執行驗證要跑的檔案是 dbt model 時,先展開成沙盒用的純 SQL(見 dbt_exec)。
 
     要跑的是哪個檔案跟 run_spec_exec 一樣:最後一個有內容的檔案。它是取回的 dbt 專案裡的
@@ -1080,7 +1080,9 @@ def _dbt_exec_mr(exec_mr: dict, exec_text, spec_text, affected_specs: tuple[Spec
     sql, reason, stand_ins = render_for_exec(path, source, exec_text, dbt_cfg["database"],
                                              _render_project(dbt_ctx), snapshots)
     if sql is None:
-        record["reason"] = reason
+        # 推上游表時就知道 model 本身不能執行驗證(blocked)時用那個原因:展開會先撞到「上游的表
+        # 不在規格裡」,說成缺表會讓人去補不需要的表
+        record["reason"] = blocked or reason
         return exec_mr, record
     files[i] = {**f, "full_content": sql}
     record["ok"] = True
@@ -2643,14 +2645,16 @@ async def review_mr(cfg: Config, mr_id: str, profile_name: str | None = None,
             exec_text, upstream = _with_upstream_tables(exec_text, exec_mr, dbt_ctx, cfg.dbt)
             exec_mr, dbt_exec = _dbt_exec_mr(exec_mr, exec_text, spec_text, exec_specs,
                                              dbt_ctx, cfg.dbt,
-                                             (upstream or {}).get("snapshots") or ())
+                                             (upstream or {}).get("snapshots") or (),
+                                             (upstream or {}).get("blocked"))
             # 執行驗證裡有好幾次模型呼叫(測資生成、重試、仲裁),越後面的剩的時間越少:
             # 每一次各自用那一刻剩下的(見 agent.llm_deadline / request_timeout)
             with llm_deadline(spec_limit, MIN_STAGE_SECONDS):
                 spec_result = await asyncio.wait_for(
                     run_spec_exec(cfg, hub, exec_mr, exec_code, exec_text,
                                   progress=progress, deadline=deadline,
-                                  stand_ins=_executed_stand_ins(dbt_exec)),
+                                  stand_ins=_executed_stand_ins(dbt_exec),
+                                  snapshots=_executed_snapshots(upstream, dbt_exec)),
                     timeout=spec_limit)
         except _SpecExecSkipped as skipped:
             report.setdefault("findings", []).append(
@@ -3649,6 +3653,17 @@ def enforce_dbt_unexecuted(report: dict, mr: dict, dbt_ctx: DbtContext | None,
         "suggestion": "以 dbt compile 取得展開後的 SQL,人工依核定規格核對。",
         "citations": []})
     return report
+
+
+def _executed_snapshots(upstream, dbt_exec) -> tuple:
+    """展開後送進沙盒的 model 直接讀、由測資代替的 snapshot(拉鏈表)紀錄;沒有就是空的。"""
+    stand_ins = set(_executed_stand_ins(dbt_exec))
+    if not stand_ins or not isinstance(upstream, dict):
+        return ()
+    return tuple({k: t.get(k) for k in ("table", "unique_key", "key_reason", "strategy", "updated_at")}
+                 for t in upstream.get("tables") or []
+                 if isinstance(t, dict) and t.get("kind") == "snapshot" and t.get("direct")
+                 and t.get("name") in stand_ins)
 
 
 def _executed_stand_ins(dbt_exec) -> tuple:
