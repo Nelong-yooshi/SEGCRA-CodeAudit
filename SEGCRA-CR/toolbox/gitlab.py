@@ -528,7 +528,9 @@ def get_mr_diff(mr_id: str = "") -> str:
     """
     mr_id = _check_mr_id(mr_id)
     if REAL_MODE:
-        mr = _as_mr(_api("GET", f"/merge_requests/{mr_id}"))
+        # render_html:GitLab 另外回 description_html(畫面上實際的樣子)。交給審查模型的說明只取
+        # 裡面看得到的文字(orchestrator.text_fields.description_for_model),不用自己判斷 Markdown
+        mr = _as_mr(_api("GET", f"/merge_requests/{mr_id}", params={"render_html": "true"}))
         changes, truncated = _api_pages(f"/merge_requests/{mr_id}/diffs")
         # GitLab 對沒填說明的 MR 回 `"description": null`(鍵在、值是 null):`.get(鍵, 預設)`
         # 拿到的是 None,後面當字串用就會出錯。標題與 sha 一樣處理
@@ -572,13 +574,17 @@ def get_mr_diff(mr_id: str = "") -> str:
                 # 會退回只用 diff。**不要塞空字串**——那會讓下游以為
                 # 「這個檔是空的」而不是「我們沒拿到」。
                 f["full_content_unavailable"] = True
+        html = mr.get("description_html")
         return json.dumps({"title": mr["title"], "description": mr.get("description", ""),
+                           **({"description_html": html} if isinstance(html, str) else {}),
                            "target_branch": mr.get("target_branch"),
                            "source_branch": mr.get("source_branch"),
                            "sha": mr.get("sha", ""), **refs, "files": files,
                            "truncated": truncated}, ensure_ascii=False)
     mr = _mock_mr(mr_id)
+    html = mr.get("description_html")
     return json.dumps({"title": mr["title"], "description": mr.get("description", ""),
+                       **({"description_html": html} if isinstance(html, str) else {}),
                        "sha": mr.get("sha", f"mock-{mr_id}"), **_diff_refs(mr),
                        "target_branch": mr.get("target_branch", "main"),
                        "source_branch": mr.get("source_branch"),

@@ -59,7 +59,7 @@ from .tool_hub import REFUSED_OTHER_MR, REFUSED_OTHER_REF, ToolHub
 from toolbox.sqltools import LINT_INCOMPLETE_CODE, LINT_MAX_CHARS, LINT_TIMEOUT_SECONDS
 from toolbox.sqltools import run_rules, run_rules_on_template
 from toolbox.sqltools import DIALECT, parse_statements, parsed_chunks
-from .text_fields import MR_CONTENT_FILE, as_text, strip_hidden
+from .text_fields import MR_CONTENT_FILE, as_text, description_for_model
 
 SYSTEM_TEMPLATE = """你是資深資料庫工程主管,負責審查 SQL merge request。\
 你的審查將直接決定 MR 能否合入,必須精準、可回溯、給得出修改建議。
@@ -2270,8 +2270,9 @@ async def review_mr(cfg: Config, mr_id: str, profile_name: str | None = None,
         # 回 null;不論 MR 從哪裡來(mock、評測),不是字串的都換成空字串
         for key in ("title", "description"):
             mr[key] = as_text(mr.get(key))
-        # 說明裡畫面上看不到的部分(HTML 註解、連結定義行)不交給審查模型;注入掃描與冷讀看原文
-        model_description, hidden_parts = strip_hidden(mr["description"])
+        # 說明裡畫面上看不到的部分不交給審查模型(有 GitLab 渲染好的 HTML 時只取看得到的文字,
+        # 見 text_fields.description_for_model);注入掃描與冷讀看原文
+        model_description, hidden_parts = description_for_model(mr)
 
         # 把這次審查釘在 MR 的 head commit 上:之後 get_file 不指定 ref 時讀的就是
         # 「正在審的那一版」,而不是目標分支的現況(目標分支讀到的是**改之前**的
@@ -4809,8 +4810,9 @@ _HIDDEN_DESCRIPTION_TITLE = "MR 說明有畫面上看不到的內容,沒有交�
 
 @_isolated_stage("說明隱藏內容揭露")
 def enforce_hidden_description(report: dict, hidden_parts: int) -> dict:
-    """MR 說明裡 GitLab 畫面上看不到的部分(HTML 註解、Markdown 的連結定義行)沒有交給主審查與
-    `get_mr_diff`(text_fields.strip_hidden),在這裡讓審核者知道有這些內容。
+    """MR 說明裡 GitLab 畫面上看不到的部分沒有交給主審查與 `get_mr_diff`
+    (text_fields.description_for_model),在這裡讓審核者知道有這些內容。段數由 strip_hidden 從原文算:
+    HTML 註解、<script>、連結定義、圖片替代文字、連結 title、HTML 屬性。
 
     **info**,不影響決策:GitLab 的說明範本本來就常有 `<!-- 請填寫… -->`。內容本身照樣經過注入掃描
     (命中就 blocked)與冷讀(看的是原文)。不寫被拿掉的原文:那是 MR 作者寫的、會貼回 MR 留言。"""
@@ -4818,8 +4820,9 @@ def enforce_hidden_description(report: dict, hidden_parts: int) -> dict:
         _put_program_finding(report, {
             "file": MR_CONTENT_FILE, "line": 0, "severity": "info",
             "title": _HIDDEN_DESCRIPTION_TITLE,
-            "detail": (f"MR 說明有 {hidden_parts} 段 GitLab 畫面上不顯示的內容(HTML 註解 `<!-- -->` 或"
-                       "連結定義行),審查模型沒有看到;注入掃描與冷讀照樣檢查了原文。"),
+            "detail": (f"MR 說明有 {hidden_parts} 段 GitLab 畫面上不顯示的內容(HTML 註解 `<!-- -->`、"
+                       "連結定義、圖片的替代文字、連結的提示文字、`<script>` 或 HTML 屬性),審查模型沒有看到;"
+                       "注入掃描與冷讀照樣檢查了原文。"),
             "suggestion": "要給審核者看的說明請寫成看得到的文字;用「編輯」打開說明可以看到這些內容。",
             "citations": []})
     return report
