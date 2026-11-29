@@ -166,8 +166,13 @@ def defuse_quick_actions(text: str) -> str:
     GitLab 對 MR 留言(不論用 API 建立或改寫)會先執行快捷指令再存,用的是留言帳號
     (GITLAB_TOKEN)的權限。總結與行內意見裡接的是模型寫的文字,MR 內容只要讓模型另起一行
     寫 `/approve` 或 `/merge`,就會用審查帳號執行。Markdown 把 `\\/` 顯示成 `/`,看的人看到的
-    內容不變。`/*` 這種 SQL 註解(`/` 後面不是英文字母)不受影響。"""
-    return _QUICK_ACTION_LINE.sub(r"\1\\/", text)
+    內容不變。`/*` 這種 SQL 註解(`/` 後面不是英文字母)不受影響。
+
+    **先拿掉 `\\r` 再檢查**:GitLab 比對快捷指令之前會先刪掉內文裡所有的 `\\r`
+    (`Gitlab::QuickActions::Extractor`:`content.delete!("\\r")`),刪完才找行首的 `/`。不先拿掉的話,
+    `\\n\\r/label`、`/\\rlabel` 這種寫法在這裡看不出是指令,到 GitLab 那邊刪掉 `\\r` 就是 `/label`。
+    拿掉之後送出的跟 GitLab 解析的是同一份內容;`\\r\\n` 換行變成 `\\n`,顯示不變。"""
+    return _QUICK_ACTION_LINE.sub(r"\1\\/", text.replace("\r", ""))
 
 
 def _api(method: str, path: str, **kwargs):

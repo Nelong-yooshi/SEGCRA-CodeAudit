@@ -754,3 +754,30 @@ def test_處理之後看的人看到的內容不變_SQL_註解不動():
     out = gitlab.defuse_quick_actions(text)
     assert out == "說明\n\\/approve\n  \\/merge 之後\n/* 註解 */\nSELECT 1 -- a/b\n路徑 /tmp/x"
     assert not _COMMAND_LINE.search(out)
+
+
+# GitLab 比對快捷指令之前先刪掉所有的 \r(Gitlab::QuickActions::Extractor:content.delete!("\r")),
+# 刪完才找行首的 /。檢查要照 GitLab 看到的那份內容做:送出的內容拿掉 \r 之後,不能有以 / 接字母開頭的行。
+def _as_gitlab_sees(body):
+    return body.replace("\r", "")
+
+
+@pytest.mark.parametrize("summary", ["總評\n\r/label ~test", "總評\n/\rlabel ~test",
+                                     "總評\r\n/label ~test"],
+                         ids=["換行後夾 CR", "斜線後夾 CR", "Windows 換行"])
+def test_總結裡夾著_CR_的快捷指令也不會送出(real, summary):
+    fake = real(FakeGitLab(existing_notes=[]))
+    gitlab.post_summary("7", summary, 80, "ok")
+    bodies = _bodies(fake)
+    assert bodies and not any(_COMMAND_LINE.search(_as_gitlab_sees(b)) for b in bodies), bodies
+
+
+def test_行內意見的說明夾著_CR_的快捷指令也不會送出(real):
+    fake = real(FakeGitLab())
+    _post(body=pipeline._format_comment({**_FINDING, "detail": "說明\n\r/label ~test"}), **REFS)
+    bodies = _bodies(fake)
+    assert bodies and not any(_COMMAND_LINE.search(_as_gitlab_sees(b)) for b in bodies), bodies
+
+
+def test_拿掉_CR_之後顯示的內容不變():
+    assert gitlab.defuse_quick_actions("一\r\n二\r\n/* 註解 */") == "一\n二\n/* 註解 */"
