@@ -2239,6 +2239,43 @@ def _snapshot_rows(case: dict, table: str, cols: list[str]) -> list[dict]:
     return out
 
 
+def _fill_snapshot_columns(case: dict, table: str, cols: list[str], snap: dict) -> tuple[dict, int]:
+    """拉鏈表裡由 dbt 算出來的管理欄位,由程式照 dbt 的寫法補上,不讓模型填。回傳 (案例, 改了幾格)。
+
+    dbt-sqlserver 建 snapshot 表時(sqlserver__build_snapshot_table):dbt_updated_at 與 dbt_valid_from 都是
+    strategy 的 updated_at(設了 updated_at 時是那一欄,timestamp 一定要設、check 可以設;check 沒設時是
+    snapshot_get_time(),沒有對應的欄位),dbt_scd_id 是 key 與 updated_at 的雜湊
+    (VARCHAR(32))。這幾欄是 dbt_valid_from 與 key 的函數,不是業務資料;模型常填錯(真模型實測第一次
+    就把 dbt_updated_at 填成跟 dbt_valid_from 不同),填錯就剔除只會讓案例平白少掉。
+    dbt_valid_from、dbt_valid_to 與 key 是測資本身的設計,照模型給的,由 _snapshot_case_problem 檢查。"""
+    import hashlib
+    idx = {c.lower(): i + 1 for i, c in enumerate(cols)}
+    key = (snap.get("unique_key") or "").lower()
+    upd = (snap.get("updated_at") or "").lower()
+    if "dbt_valid_from" not in idx:
+        return case, 0
+    changed = 0
+    rows = []
+    for r in case.get("rows") or []:
+        if not (isinstance(r, list) and r and _table_key(r[0]) == table and len(r) > idx["dbt_valid_from"]):
+            rows.append(r)
+            continue
+        r = list(r) + [None] * (len(cols) + 1 - len(r))
+        vf = r[idx["dbt_valid_from"]]
+        want = {"dbt_updated_at": vf}
+        if upd and upd in idx:
+            want[upd] = vf
+        if "dbt_scd_id" in idx:
+            raw = f"{r[idx[key]] if key in idx else ''}|{vf}"
+            want["dbt_scd_id"] = hashlib.md5(raw.encode("utf-8")).hexdigest()
+        for col, v in want.items():
+            if col in idx and r[idx[col]] != v:
+                r[idx[col]] = v
+                changed += 1
+        rows.append(r)
+    return {**case, "rows": rows}, changed
+
+
 def _snapshot_case_problem(rows: list[dict], snap: dict, day: datetime) -> str | None:
     """一個案例裡一張拉鏈表的資料,不是真的 snapshot 會產生的樣子時回原因(哪個 key、違反哪一條)。"""
     table, key = snap["table"], (snap.get("unique_key") or "").lower() or None
@@ -2293,6 +2330,8 @@ def _effective(vf, vt, day: datetime) -> bool:
 def _snapshot_checks(plan: dict, snaps, day: datetime) -> tuple[dict, list[dict], list[str]]:
     """讀 snapshot 的規則,拉鏈表的測資由程式檢查(不靠模型)。回傳 (留下的計畫, 剔除的, 缺口)。
 
+    先把 dbt 算出來的管理欄位補上(_fill_snapshot_columns,補了幾格記在計畫的 `snapshot_filled`),再檢查。
+
     真模型產生的拉鏈表常見三種問題(review 的實測要求):版本沒涵蓋測資日期(正確的 SQL 也撈不到)、
     沒有舊版本(取版本的條件寫錯也驗不出來)、管理欄位不是 snapshot 會產生的樣子。
       1. 讓規則命中的案例,每張拉鏈表要有一列在測資日期有效的版本(dbt_valid_from ≤ 測資日期,
@@ -2314,12 +2353,15 @@ def _snapshot_checks(plan: dict, snaps, day: datetime) -> tuple[dict, list[dict]
             gaps.append(f"拉鏈表 {s['table']}:{s.get('key_reason') or 'unique_key 認不出來'},"
                         "沒驗到取版本的條件")
     has_old = {_table_key(s["table"]): False for s in snaps if s.get("unique_key")}
+    filled = 0
     for case in plan.get("cases") or []:
         problem = None
         rows_by = {}
         for s in snaps:
             table = _table_key(s["table"])
             cols = [c["name"] for c in cols_by_table[table]]
+            case, n = _fill_snapshot_columns(case, table, cols, s)
+            filled += n
             rows = _snapshot_rows(case, table, cols)
             rows_by[table] = (s, rows)
             problem = _snapshot_case_problem(rows, {**s, "table": table}, day)
@@ -2351,7 +2393,7 @@ def _snapshot_checks(plan: dict, snaps, day: datetime) -> tuple[dict, list[dict]
         if not ok:
             gaps.append(f"拉鏈表 {table} 沒有舊版本(同一個 key 沒有在測資日期之前結束的版本),"
                         "沒驗到取版本的條件")
-    return {**plan, "cases": kept}, dropped, gaps
+    return {**plan, "cases": kept, "snapshot_filled": filled}, dropped, gaps
 
 
 def _required_tables(sql: str, plan: dict) -> set[str]:

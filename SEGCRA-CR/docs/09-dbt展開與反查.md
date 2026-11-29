@@ -322,6 +322,30 @@ CREATE To」的輸出(可以包在 ```sql 圍欄裡,也可以不包)。新增或
    - 資料列的表名寫成 `dbo.x`、`[dbo].[x]` 時去掉 `dbo.`(`_bare_row_tables`,所有執行驗證都適用):規格的表
      結構是 `[dbo].[x]`,模型常照抄;以前整個案例當成表名非法丟掉、重新生成,真模型實測一輪多花 20 多分鐘。
 
+9. **拉鏈表(snapshot)的測資由程式檢查**(`spec_exec._snapshot_checks`,要驗的 model 直接讀 snapshot 時):
+   審查時日期變數一律給測資日期(`spec_exec.WIN_START`,`upstream_tables.TEST_DATE` 同一天)。拉鏈表的版本沒涵蓋
+   測資日期時,正確的 SQL 也撈不到;沒有舊版本時,取版本的條件(`dbt_valid_to IS NULL`,或
+   `日期 >= dbt_valid_from AND 日期 < ISNULL(dbt_valid_to, …)`)寫錯也驗不出來。snapshot 的紀錄多帶 `strategy` 與
+   `unique_key`(只認單一欄位名稱;清單、運算式、沒設定記原因),管線把直接讀的交給執行驗證(`_executed_snapshots`)。
+   測資生成之後、送進沙盒之前檢查:
+   1. 讓規則命中的案例,拉鏈表要有一列在測資日期有效的版本(`dbt_valid_from` ≤ 測資日期 00:00,`dbt_valid_to`
+      是 NULL 或晚於測資日期);沒有就剔除,列缺口「拉鏈表沒有在測資日期有效的版本」。
+   2. 整組案例裡至少一個 key 同時有有效版本與已結束的舊版本(`dbt_valid_to` ≤ 測資日期);沒有就列缺口
+      「拉鏈表沒有舊版本,沒驗到取版本的條件」。
+   3. 同一個 key 最多一列 `dbt_valid_to` 是 NULL;4. 版本時間不重疊(`dbt_valid_from` < `dbt_valid_to`,前一版的
+      `dbt_valid_to` ≤ 下一版的 `dbt_valid_from`);6. `dbt_updated_at` 等於 `dbt_valid_from`,timestamp 的
+      `dbt_valid_from` 等於 `updated_at` 那一欄;7. `dbt_scd_id` 有值、不超過 32 字、不重複;時間看不懂也算。
+      不符合的剔除,寫明是哪個 key、哪一條(這種資料不是 snapshot 真的會產生的)。
+   5. `unique_key` 認不出來時不猜,列缺口寫明原因;要 key 的 2–4 不做,其他照做。
+
+   剔除的案例跟 `_empty_read_misses` 一樣不執行、不交給仲裁,列進覆蓋缺口,執行驗證不算通過。給測資生成的上游說明
+   在有 snapshot 時寫明測資日期、要放已結束的舊版本與「舊版本符合、有效版本不符合」的案例;要驗的 model 自己讀
+   `dbt_valid_from` 時,再要一個測資日期之後才開始的版本。
+
+   **用 `run_started_at` 分流取版本的寫法不會執行驗證**:審查時 `run_started_at` 是審查開始的時間,跟測資日期
+   對不上,記成待驗證(`RUN_STARTED_AT_UNVERIFIED`),由 H008 交人工。推上游時就知道這件事
+   (`UpstreamResult.blocked`),管線記的原因用它;以前會先撞到「上游的表不在規格裡」,說成缺表。
+
 **snapshot 的設定照 dbt 的優先順序合併**:`dbt_project.yml` 的 `snapshots:` 區段(專案名底下一層層
 資料夾,越深的蓋掉越淺的;`+鍵` 或值不是物件的鍵是設定)< 屬性檔(yml)的 `config:` < 區塊裡的
 `config()`。合併後的 `alias` 是固定的表名時,建出來的表就叫那個名稱(展開時 `ref()` 也指到它)。其他設定要能確定,否則不建、寫出原因:`config()` 只能有一個、參數都要是常值;只認不影響表名

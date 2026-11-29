@@ -4041,7 +4041,7 @@ MUTANTS.update({
         '    if is_dbt_template(rendered.sql):',
         '    if False:'),
     'dbt執行:pipeline 不展開': ('pipeline.py',
-        '            exec_mr, dbt_exec = _dbt_exec_mr(exec_mr, exec_text, spec_text, exec_specs,\n                                             dbt_ctx, cfg.dbt,\n                                             (upstream or {}).get("snapshots") or ())\n',
+        '            exec_mr, dbt_exec = _dbt_exec_mr(exec_mr, exec_text, spec_text, exec_specs,\n                                             dbt_ctx, cfg.dbt,\n                                             (upstream or {}).get("snapshots") or (),\n                                             (upstream or {}).get("blocked"))\n',
         ''),
     'dbt執行:沒開 dbt 也展開': ('pipeline.py',
         '    if not dbt_cfg or dbt_cfg.get("enabled") is not True:\n        return None\n    if dbt_ctx is None',
@@ -7724,8 +7724,8 @@ MUTANTS.update({
         "            exec_text, upstream = _with_upstream_tables(exec_text, exec_mr, dbt_ctx, cfg.dbt)",
         "            upstream = None"),
     "上游表:snapshot 沒帶進展開": ("pipeline.py",
-        '                                             (upstream or {}).get("snapshots") or ())',
-        "                                             ())"),
+        '                                             (upstream or {}).get("snapshots") or (),',
+        "                                             (),"),
     "上游表:模型輸出的紀錄不蓋掉": ("pipeline.py",
         '    report["_upstream_tables"] = record' + NL + "    if not record:",
         "    if not record:"),
@@ -8133,6 +8133,50 @@ MUTANTS.update({
  "拉鏈表:一般上游也當拉鏈表": ("pipeline.py",
      '                 if isinstance(t, dict) and t.get("kind") == "snapshot" and t.get("direct")',
      '                 if isinstance(t, dict) and t.get("direct")'),
+})
+
+# 推上游時就知道 model 本身不能執行驗證:帶著真正的原因
+MUTANTS.update({
+ "上游原因:不帶": (UT,
+     '        if isinstance(why, str) and _model_blocked(why):',
+     '        if False:'),
+ "上游原因:管線不用": ("pipeline.py",
+     '        record["reason"] = blocked or reason',
+     '        record["reason"] = reason'),
+ "上游原因:不認 run_started_at": (UT,
+     '    return (why == RUN_STARTED_AT_UNVERIFIED or why.startswith("增量 model")',
+     '    return (why.startswith("增量 model")'),
+ "上游原因:不認增量": (UT,
+     ' or why.startswith("增量 model")' + NL,
+     NL),
+ "上游原因:不認同名 macro": (UT,
+     '            or "同名的 macro" in why)',
+     '            )'),
+ "上游原因:展開失敗也當成 model 不能驗": (UT,
+     '    return (why == RUN_STARTED_AT_UNVERIFIED or why.startswith("增量 model")',
+     '    return (True or why.startswith("增量 model")'),
+})
+
+# 拉鏈表裡 dbt 算出來的管理欄位由程式補上
+MUTANTS.update({
+ "拉鏈表補欄位:不補": (SE,
+     '            case, n = _fill_snapshot_columns(case, table, cols, s)',
+     '            n = 0'),
+ "拉鏈表補欄位:不補 dbt_updated_at": (SE,
+     '        want = {"dbt_updated_at": vf}',
+     '        want = {}'),
+ "拉鏈表補欄位:不補 updated_at 那一欄": (SE,
+     '        if upd and upd in idx:' + NL + '            want[upd] = vf',
+     '        if False:' + NL + '            want[upd] = vf'),
+ "拉鏈表補欄位:不補 scd_id": (SE,
+     '        if "dbt_scd_id" in idx:' + NL + '            raw = ',
+     '        if False:' + NL + '            raw = '),
+ "拉鏈表補欄位:scd_id 不含 key": (SE,
+     "            raw = f\"{r[idx[key]] if key in idx else ''}|{vf}\"",
+     "            raw = f\"|{vf}\""),
+ "拉鏈表補欄位:不記補了幾格": (SE,
+     '    return {**plan, "cases": kept, "snapshot_filled": filled}, dropped, gaps',
+     '    return {**plan, "cases": kept, "snapshot_filled": 0}, dropped, gaps'),
 })
 
 if __name__ == "__main__":

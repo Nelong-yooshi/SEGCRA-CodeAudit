@@ -91,12 +91,8 @@ def test_舊版本跟有效版本要是同一個_key():
     ([snap("A1", "A", OLD_FROM), snap("A1", "A", CUR_FROM)], "不只一列 dbt_valid_to 是 NULL"),
     ([snap("A1", "B", OLD_FROM, "2026-05-25 00:00:00"), snap("A1", "A", CUR_FROM)], "版本的時間重疊"),
     ([snap("A1", "A", CUR_FROM, CUR_FROM)], "dbt_valid_from 不早於 dbt_valid_to"),
-    ([snap("A1", "A", CUR_FROM, upd_at="2026-05-21 00:00:00")], "dbt_updated_at 跟 dbt_valid_from 不同"),
-    ([snap("A1", "A", CUR_FROM, upd="2026-05-21 00:00:00")], "timestamp 的 dbt_valid_from 跟 upd_time 不同"),
-    ([snap("A1", "A", CUR_FROM, sid="")], "dbt_scd_id 是空的"),
-    ([snap("A1", "A", CUR_FROM, sid="x" * 33)], "dbt_scd_id 超過 32 個字"),
-    ([snap("A1", "B", OLD_FROM, OLD_TO, sid="s"), snap("A1", "A", CUR_FROM, sid="s")], "dbt_scd_id 重複"),
     ([snap("A1", "A", "昨天")], "管理欄位的時間看不懂"),
+    ([snap("A1", "A", CUR_FROM, "明天")], "管理欄位的時間看不懂"),
     ([snap("A1", "A", None)], "dbt_valid_from 是空的"),
 ])
 def test_不是_snapshot_會產生的資料_剔除並寫明哪一條(rows, why):
@@ -105,6 +101,76 @@ def test_不是_snapshot_會產生的資料_剔除並寫明哪一條(rows, why):
     (d,) = dropped
     assert d["case_id"] == "T" and why in d["reason"] and "snap_cust" in d["reason"]
     assert any("案例 T(" in g and why in g for g in gaps)
+
+
+@pytest.mark.parametrize("rows, cells", [
+    ([snap("A1", "B", OLD_FROM, OLD_TO), snap("A1", "A", CUR_FROM, upd_at="2026-05-21 00:00:00")], 3),
+    ([snap("A1", "B", OLD_FROM, OLD_TO), snap("A1", "A", CUR_FROM, upd="2026-05-21 00:00:00")], 3),
+    ([snap("A1", "B", OLD_FROM, OLD_TO), snap("A1", "A", CUR_FROM, sid="")], 2),
+    ([snap("A1", "B", OLD_FROM, OLD_TO), snap("A1", "A", CUR_FROM, sid="x" * 33)], 2),
+    ([snap("A1", "B", OLD_FROM, OLD_TO, sid="s"), snap("A1", "A", CUR_FROM, sid="s")], 2),
+])
+def test_dbt_算出來的管理欄位由程式補上_不剔除_記下補了幾格(rows, cells):
+    """模型填錯 dbt_updated_at、updated_at 那一欄或 dbt_scd_id:這幾欄是 dbt_valid_from 與 key 的函數,照
+    dbt 的寫法補上(scd_id 每列也補成雜湊,所以 cells 含每列的 scd_id)。"""
+    plan, dropped, gaps = check(case("T", True, rows))
+    assert ids(plan) == ["T"] and dropped == [] and gaps == []
+    assert plan["snapshot_filled"] == cells
+    snaps = [r for r in plan["cases"][0]["rows"] if r[0] == "snap_cust"]
+    for r in snaps:
+        _, _acct, _lv, upd, sid, upd_at, frm, _to = r
+        assert upd == frm and upd_at == frm and len(sid) == 32
+    assert len({r[4] for r in snaps}) == len(snaps)                       # scd_id 不重複
+
+
+def test_check_strategy_不改_updated_at_那一欄():
+    meta = {**SNAP, "strategy": "check", "updated_at": None}
+    rows = [snap("A1", "B", OLD_FROM, OLD_TO, upd="2000-01-01 00:00:00"),
+            snap("A1", "A", CUR_FROM, upd="2000-01-01 00:00:00")]
+    plan, _, _ = check(case("T", True, rows), snaps=(meta,))
+    assert [r[3] for r in plan["cases"][0]["rows"] if r[0] == "snap_cust"] == ["2000-01-01 00:00:00"] * 2
+
+
+def test_check_strategy_設了_updated_at_時那一欄也補():
+    meta = {**SNAP, "strategy": "check"}
+    rows = [snap("A1", "B", OLD_FROM, OLD_TO, upd="2000-01-01 00:00:00"),
+            snap("A1", "A", CUR_FROM, upd="2000-01-01 00:00:00")]
+    plan, dropped, _ = check(case("T", True, rows), snaps=(meta,))
+    assert dropped == []
+    assert [r[3] for r in plan["cases"][0]["rows"] if r[0] == "snap_cust"] == [OLD_FROM, CUR_FROM]
+
+
+def test_管理欄位都對時一格都不改():
+    from orchestrator.spec_exec import _fill_snapshot_columns
+    cols = ["ACCT_NO", "CUST_LEVEL", "UPD_TIME", "dbt_scd_id", "dbt_updated_at", "dbt_valid_from", "dbt_valid_to"]
+    once, n1 = _fill_snapshot_columns(GOOD_T, "snap_cust", cols, SNAP)
+    again, n2 = _fill_snapshot_columns(once, "snap_cust", cols, SNAP)
+    assert n1 == 2 and n2 == 0 and again == once                          # 第一次只補 scd_id
+
+
+def test_沒有_dbt_valid_from_欄位時不補():
+    from orchestrator.spec_exec import _fill_snapshot_columns
+    assert _fill_snapshot_columns(GOOD_T, "snap_cust", ["ACCT_NO"], SNAP) == (GOOD_T, 0)
+
+
+@pytest.mark.parametrize("rows, why", [
+    ([{"acct_no": "A1", "dbt_scd_id": "", "dbt_valid_from": CUR_FROM, "dbt_updated_at": CUR_FROM,
+       "upd_time": CUR_FROM, "dbt_valid_to": None}], "dbt_scd_id 是空的"),
+    ([{"acct_no": "A1", "dbt_scd_id": "x" * 33, "dbt_valid_from": CUR_FROM, "dbt_updated_at": CUR_FROM,
+       "upd_time": CUR_FROM, "dbt_valid_to": None}], "dbt_scd_id 超過 32 個字"),
+    ([{"acct_no": "A1", "dbt_scd_id": "s", "dbt_valid_from": OLD_FROM, "dbt_updated_at": OLD_FROM,
+       "upd_time": OLD_FROM, "dbt_valid_to": OLD_TO},
+      {"acct_no": "A1", "dbt_scd_id": "s", "dbt_valid_from": CUR_FROM, "dbt_updated_at": CUR_FROM,
+       "upd_time": CUR_FROM, "dbt_valid_to": None}], "dbt_scd_id 重複"),
+    ([{"acct_no": "A1", "dbt_scd_id": "s", "dbt_valid_from": CUR_FROM, "dbt_updated_at": OLD_FROM,
+       "upd_time": CUR_FROM, "dbt_valid_to": None}], "dbt_updated_at 跟 dbt_valid_from 不同"),
+    ([{"acct_no": "A1", "dbt_scd_id": "s", "dbt_valid_from": CUR_FROM, "dbt_updated_at": CUR_FROM,
+       "upd_time": OLD_FROM, "dbt_valid_to": None}], "timestamp 的 dbt_valid_from 跟 upd_time 不同"),
+])
+def test_管理欄位的檢查本身照樣攔得到(rows, why):
+    """補欄位之後這幾條不會再發生;檢查留著當防線(補不了的情況、之後有人改了補欄位的寫法)。"""
+    snap_meta = {**SNAP, "table": "snap_cust", "unique_key": "ACCT_NO", "updated_at": "UPD_TIME"}
+    assert why in spec_exec._snapshot_case_problem(rows, snap_meta, DAY)
 
 
 def test_最後一個版本以外的都要有結束時間():
@@ -137,8 +203,8 @@ def test_表名帶_schema_或方括號也認得():
                                     "snapshot 的 unique_key 是清單(多個欄位),拉鏈表的版本檢查還不支援"])
 def test_unique_key_認不出來時列缺口寫明原因_其他檢查照做(reason):
     meta = {**SNAP, "unique_key": None, "key_reason": reason}
-    plan, dropped, gaps = check(GOOD_T, case("T2", True, [snap("A1", "A", CUR_FROM, sid="")]), snaps=(meta,))
-    assert ids(plan) == ["T"]                                    # scd_id 的檢查照做
+    plan, dropped, gaps = check(GOOD_T, case("T2", True, [snap("A1", "A", "昨天")]), snaps=(meta,))
+    assert ids(plan) == ["T"]                                    # 時間的檢查照做
     assert f"拉鏈表 snap_cust:{reason},沒驗到取版本的條件" in gaps
     assert not any("沒有舊版本" in g for g in gaps)               # 要 key 的那條不做
 
@@ -244,3 +310,10 @@ def test_舊版本剛好在測資日期結束_也算舊版本():
     rows = [snap("A1", "B", OLD_FROM, "2026-06-01 00:00:00"), snap("A1", "A", "2026-06-01 00:00:00")]
     plan, dropped, gaps = check(case("T", True, rows))
     assert ids(plan) == ["T"] and dropped == [] and gaps == []
+
+
+def test_不同_key_同一個開始時間_scd_id_也不同():
+    rows = [snap("A1", "B", OLD_FROM, OLD_TO), snap("A1", "A", CUR_FROM),
+            snap("A7", "B", OLD_FROM, OLD_TO), snap("A7", "A", CUR_FROM)]
+    plan, dropped, gaps = check(case("T", True, rows))
+    assert dropped == [] and gaps == []
