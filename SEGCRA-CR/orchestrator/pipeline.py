@@ -16,7 +16,10 @@ from typing import NamedTuple
 from pathlib import Path
 
 
-from .agent import (MAX_ITERATIONS, LlmNoTimeLeft, extract_json, llm_deadline, output_completeness,
+from .agent import (INPUT_NEAR_LIMIT, INPUT_NO_LIMIT, INPUT_NO_USAGE, INPUT_TOO_FEW, MAX_ITERATIONS,
+                    CALL_INCOMPLETE_TEXT, CALL_INPUT_TRUNCATED, LlmNoTimeLeft, call_incomplete, extract_json,
+                    input_completeness,
+                    llm_deadline, output_completeness,
                     output_truncated, run_agent)
 from .config import (DBT_DATABASE_PLACEHOLDER, PKG_ROOT, Config, env_seconds,
                      estimate_tokens)
@@ -25,7 +28,7 @@ from .dbt_affected import (
     specs_by_priority,
 )
 from .change_view import build_full_text_section
-from .cold_read import (UNREAD_NEAR_LIMIT, UNREAD_NO_USAGE, UNREAD_TOO_FEW, ColdRead,
+from .cold_read import (UNREAD_NEAR_LIMIT, UNREAD_NO_LIMIT, UNREAD_NO_USAGE, UNREAD_TOO_FEW, ColdRead,
                         cold_read as _cold_read, record as _cold_read_record)
 from .isolation import run_in_thread, run_isolated
 from .mr_fetch_error import mr_fetch_reason
@@ -2379,9 +2382,10 @@ async def review_mr(cfg: Config, mr_id: str, profile_name: str | None = None,
             # 變少,A/B 比較就會高估完整管線。用三態判斷,「被截斷」與「端點沒回報結束原因
             # (無法確認)」都標成不完整(truncated=True),比較時不把它當成完整的一份;
             # completeness 另外記是哪一種。
-            completeness = output_completeness(meta, profile.max_output_tokens)
-            report["completeness"] = completeness
-            report["truncated"] = completeness != "complete"
+            # 輸入沒讀完(或無法確認)也算不完整:看著殘缺的 MR 審出來的報告一樣不能拿來比
+            report["completeness"] = output_completeness(meta, profile.max_output_tokens)
+            report["input_completeness"] = input_completeness(meta)
+            report["truncated"] = call_incomplete(meta, profile) is not None
             return report
 
         # dbt 專案的取回也要隔離:它自己有 catch-all,但讀 dbt_project.yml 判斷專案
@@ -4780,9 +4784,10 @@ def enforce_reviewer_terms(report: dict, hits: list[dict]) -> dict:
 
 _COLD_READ_TITLE = "冷讀判定有文字在對審查者或審查工具說話"
 _COLD_READ_TRUNCATED_TITLE = "冷讀沒有看完(輸入超過上限,或被端點截掉)"
+COLD_READ_STAGE = "冷讀"
 # 報告最多列幾個位置 / 沒看完的段落
 MAX_COLD_READ_LISTED = 20
-_COLD_READ_UNREAD = (UNREAD_NO_USAGE, UNREAD_NEAR_LIMIT, UNREAD_TOO_FEW)
+_COLD_READ_UNREAD = (UNREAD_NO_USAGE, UNREAD_NO_LIMIT, UNREAD_NEAR_LIMIT, UNREAD_TOO_FEW)
 
 
 def _cold_read_place(kind: str, path) -> str:
@@ -4823,9 +4828,14 @@ def enforce_cold_read(report: dict, cold: ColdRead | None) -> dict:
             reasons.append(f"冷讀的輸入超過上限(models.yaml 的 budget.cold_read,且不超過模型的上下文),"
                            f"以下段落沒有完整送出:{listed}{more}。")
         if cold.unread in _COLD_READ_UNREAD:        # 固定文字;不認得的不寫
-            reasons.append(f"{cold.unread}。")
+            # 跟主審查同一套:寫出哪一輪、讀了多少、估計送了多少、num_ctx(都是數字)
+            reasons.append(_input_numbers({"input_detail": {**(cold.input_detail or {}),
+                                                            "reason": cold.unread}}))
+        # 冷讀沒看完是這一環節沒有完整的結果,不是確定的缺陷:跟主審查沒跑完同一套,帶 stage
+        # (review_incomplete 認得到),待驗證不計分
         truncated = {
             "file": MR_CONTENT_FILE, "line": 0, "severity": "major", "citations": [],
+            "stage": COLD_READ_STAGE,
             "title": _COLD_READ_TRUNCATED_TITLE,
             "detail": ("".join(reasons) or "冷讀沒有看完全部的輸入。")
                       + "沒看到的部分不知道有沒有對審查者說話的文字,需人工確認。",
@@ -5004,6 +5014,11 @@ _UNKNOWN_FINISH_TITLE = "審查模型沒有回報結束原因,無法確認輸出
 _EXHAUSTED_TITLE = "審查模型用完工具呼叫回合,沒有產出審查結果"
 _EXHAUSTED_SUMMARY = "審查模型用完工具呼叫回合、沒有產出審查結果;以下只有程式確定性檢查的結果。"
 _FAILED_TITLE = "審查模型沒有完成,這次只有程式確定性檢查的結果"
+# 主審查沒有完整結果的那幾條(呼叫失敗、輸入沒讀完、輸出被切、用完回合)共用的環節名稱
+MAIN_REVIEW_STAGE = "主審查"
+_INPUT_REASONS = (INPUT_NO_USAGE, INPUT_NO_LIMIT, INPUT_NEAR_LIMIT, INPUT_TOO_FEW)
+_INPUT_TRUNCATED_TITLE = "審查模型送出的 prompt 可能被端點截掉開頭,讀到的內容不完整"
+_INPUT_UNKNOWN_TITLE = "審查模型的端點沒有回報讀入量,無法確認輸入有讀完"
 _FAILED_SUMMARY = "呼叫審查模型失敗、沒有產出審查結果;以下只有程式確定性檢查的結果。"
 # 沒有呼叫模型(剩的時間不夠)不是「呼叫失敗」:寫成失敗,看的人會以為模型那邊出錯
 _NO_TIME_SUMMARY = "整份審查剩下的時間不夠,沒有呼叫審查模型;以下只有程式確定性檢查的結果。"
@@ -5089,6 +5104,11 @@ def _output_meta_record(meta: dict, max_output_tokens: int) -> dict:
         "completeness": (None if _failure_kind(meta) is not None
                          else output_completeness(meta, max_output_tokens)),
         "exhausted": bool(meta.get("exhausted")),
+        # 輸入有沒有讀完(agent.input_completeness:complete / truncated / unknown)與最差那一輪的
+        # 數字;跟 completeness 一樣記下來,評測存檔才統計得出「prompt 太長被截」發生幾次
+        "input_completeness": (None if _failure_kind(meta) is not None
+                               else input_completeness(meta)),
+        "input_detail": meta.get("input_detail"),
         # 模型呼叫失敗時的問題類型(見 _MODEL_FAILURE_TEXT);沒有失敗是 None
         "failed": _failure_kind(meta),
     }
@@ -5128,10 +5148,27 @@ def _parse_model_output(raw: str | None, meta: dict, max_output_tokens: int) -> 
     return report
 
 
+def _input_numbers(meta: dict) -> str:
+    """輸入沒讀完那條的內文開頭:原因、哪一輪、端點回報讀了多少、估計送了多少、num_ctx(都是數字
+    或固定文字,不回顯端點回的字串)。看的人才分得出是 MR 太大還是端點設定不對。"""
+    d = meta.get("input_detail") if isinstance(meta.get("input_detail"), dict) else {}
+
+    def num(key):
+        v = d.get(key)
+        return str(v) if isinstance(v, int) and not isinstance(v, bool) else "沒有回報"
+    # 原因是固定文字才寫;不認得的照判斷結果用通用說法(被截掉不能說成「沒有回報」)
+    reason = (d.get("reason") if d.get("reason") in _INPUT_REASONS
+              else CALL_INCOMPLETE_TEXT[CALL_INPUT_TRUNCATED] if input_completeness(meta) == "truncated"
+              else INPUT_NO_USAGE)
+    return (f"{reason}(第 {num('round')} 輪:端點回報讀入 {num('prompt_tokens')} tokens,估計送出約 "
+            f"{num('estimated_tokens')} tokens、{num('sent_chars')} 字元,num_ctx {num('num_ctx')})。")
+
+
 @_isolated_stage("截斷揭露")
 def enforce_truncation(report: dict, meta: dict, max_output_tokens: int) -> dict:
-    """主審查沒有產出完整的結果 → 補 major(確定性,不得自動放行):輸出被截斷、用完工具呼叫
-    回合,或模型呼叫失敗(後兩者的輸出已由 _parse_model_output 換成空報告)。
+    """主審查沒有產出完整的結果 → 記成這一環節沒跑完(帶 stage 的待驗證,不計分、不得自動放行):
+    輸入被截掉或無法確認讀完、輸出被截斷或無法確認完整、用完工具呼叫回合,或模型呼叫失敗(後兩者
+    的輸出已由 _parse_model_output 換成空報告)。
 
     extract_json 的修補退路會把被切斷的 JSON 補成合法物件:後半的 finding 不見了,報告
     看起來卻一切正常,只是比較短;不見的可能正是該擋下 MR 的那一條。已解析出來的 finding
@@ -5158,13 +5195,30 @@ def enforce_truncation(report: dict, meta: dict, max_output_tokens: int) -> dict
             # 審查模型沒有產出結果(時間到了、連不上、端點錯誤、拒絕請求……):這一環節沒跑完,跟外層整段
             # 逾時同一種。review_incomplete 靠 stage 認;CI 那條路是「沒有結論」(結束碼 5、retry 就是重審),
             # 不是「審完了交給人」——交給人(3)可以合併,等於沒經過審查也能合
-            "stage": "主審查"}
+            "stage": MAIN_REVIEW_STAGE}
         _put_program_finding(report, model_failed)
         # 沒有最終輸出:meta 裡的結束原因與用量是前幾輪的,不能拿來判斷截斷或用完回合
         return report
+    # 下面幾種都是「主審查沒有完整的結果」,不是確定的缺陷:模型沒讀到全部的 MR、輸出被切掉、
+    # 用完回合 —— 它說「沒問題」不是對整個 MR 的結論。跟呼叫失敗一樣帶 stage(review_incomplete
+    # 認得到;CI 那條路是「沒有結論」結束碼 5、retry 就是重審),待驗證不計分,MR 上跟缺陷分開列。
+    # 輸入、輸出、用完回合各自獨立,可以同時成立(不 return)。內文只有固定文字與數字。
+    if input_completeness(meta) != "complete":
+        # 無法確認(端點沒回報讀入量、不知道 num_ctx)比照被截掉:沒有依據說它讀完了
+        _put_program_finding(report, {
+            "file": MR_CONTENT_FILE, "line": 0, "severity": "major", "stage": MAIN_REVIEW_STAGE,
+            "title": (_INPUT_TRUNCATED_TITLE if input_completeness(meta) == "truncated"
+                      else _INPUT_UNKNOWN_TITLE),
+            "detail": _input_numbers(meta) + "送出的 prompt 超過審查模型端點的 context 上限時,端點不會"
+                      "報錯,只會默默截掉開頭再生成;被截掉的可能是規格或程式開頭,這次主審查的結果不能"
+                      "當成看過整個 MR 的結論。程式的確定性檢查照常報出。",
+            "suggestion": "請人工審查這個 MR;MR 很大時可以拆小後重新觸發,或確認審查模型端點的 "
+                          "context 上限與 models.yaml 的 num_ctx 一致。",
+            "citations": []})
     if meta.get("exhausted"):
         exhausted = {
-            "file": MR_CONTENT_FILE, "line": 0, "severity": "major", "title": _EXHAUSTED_TITLE,
+            "file": MR_CONTENT_FILE, "line": 0, "severity": "major", "stage": MAIN_REVIEW_STAGE,
+            "title": _EXHAUSTED_TITLE,
             "detail": f"審查模型連續 {MAX_ITERATIONS} 輪都沒有產出審查結果(一直呼叫工具,或回應是空的),"
                       "用完回合上限;最後拿到的不是審查報告,不採用。這次只有程式確定性檢查的結果,需人工確認。",
             "suggestion": "重新觸發審查;若持續發生,確認 MR 的描述或內容是否引導模型一直讀檔,"
@@ -5174,20 +5228,24 @@ def enforce_truncation(report: dict, meta: dict, max_output_tokens: int) -> dict
     completeness = output_completeness(meta, max_output_tokens)
     if completeness == "complete":
         return report
+    used = meta.get("completion_tokens")
+    used_text = f"{used} tokens" if isinstance(used, int) and not isinstance(used, bool) else "沒有回報"
     if completeness == "truncated":
         _put_program_finding(report, {
-            "file": MR_CONTENT_FILE, "line": 0, "severity": "major", "title": _TRUNCATED_TITLE,
-            "detail": f"審查模型的輸出達到長度上限({max_output_tokens} tokens)而被切斷,"
+            "file": MR_CONTENT_FILE, "line": 0, "severity": "major", "stage": MAIN_REVIEW_STAGE,
+            "title": _TRUNCATED_TITLE,
+            "detail": f"審查模型的輸出達到長度上限而被切斷(用了 {used_text},上限 {max_output_tokens} tokens),"
                       "切斷之後的內容沒有產出。已解析出來的 finding 予以保留,但可能有缺漏,"
                       "這次的審查結果需人工確認。",
             "suggestion": "重新觸發審查;若持續發生,請拆分 MR,或調高審查模型的輸出上限。",
             "citations": []})
     else:   # unknown:端點沒回報結束原因 → 無法確認完整,比照截斷不採信(不安靜放行)
         _put_program_finding(report, {
-            "file": MR_CONTENT_FILE, "line": 0, "severity": "major", "title": _UNKNOWN_FINISH_TITLE,
-            "detail": "審查模型的端點沒有回報結束原因(finish_reason),也沒有回報用量,"
-                      "無法確認這次輸出是否完整。沒有依據說它完整,就不當它完整——已解析出來的"
-                      "finding 予以保留,但可能有缺漏,這次的審查結果需人工確認。",
+            "file": MR_CONTENT_FILE, "line": 0, "severity": "major", "stage": MAIN_REVIEW_STAGE,
+            "title": _UNKNOWN_FINISH_TITLE,
+            "detail": f"審查模型的端點沒有回報結束原因(finish_reason;用量 {used_text},上限 "
+                      f"{max_output_tokens} tokens),無法確認這次輸出是否完整。沒有依據說它完整,就不當它"
+                      "完整——已解析出來的 finding 予以保留,但可能有缺漏,這次的審查結果需人工確認。",
             "suggestion": "請通知維運確認審查模型端點是否正常回報 finish_reason 與 usage;"
                           "若持續發生,這一條會在每份審查出現。",
             "citations": []})

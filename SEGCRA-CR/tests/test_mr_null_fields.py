@@ -62,7 +62,10 @@ def test_抽規則碼時_值是_None_的欄位當成空字串(mr):
 def test_沒填說明的_MR_照常審完(review):
     """mock 模式的 MR 直接讀 fixture(不經過真實 GitLab 那層),驗的是 review_mr 自己的處理。"""
     mr = dict(_mr(), description=None)
-    report, _, _ = review(CLEAN_REPORT, {"prompt_tokens": 1, "completion_tokens": 1}, mr=mr)
+    # 正常的端點:乾淨結束、輸入讀完了(沒回報的話主審查會正確地記成沒跑完,不是這條要測的)
+    report, _, _ = review(CLEAN_REPORT, {"finish_reason": "stop", "prompt_tokens": 1,
+                                         "completion_tokens": 1, "input_completeness": "complete"},
+                          mr=mr)
     assert report["decision"] in ("auto_approved", "needs_human", "blocked")
     assert not any(f.get("stage") for f in report["findings"]), report["findings"]
 

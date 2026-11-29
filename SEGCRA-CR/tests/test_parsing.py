@@ -229,6 +229,7 @@ def test_仲裁輸出不可信時沒有結論(monkeypatch, raw):
     async def fake(*a, meta=None, **kw):
         if meta is not None:
             meta["finish_reason"] = "stop"
+            meta["input_completeness"] = "complete"   # 端點回報讀完了
         return raw
 
     monkeypatch.setattr(spec_exec, "run_agent", fake)
@@ -241,6 +242,7 @@ def test_合法的仲裁判定採用(monkeypatch, who):
     async def fake(*a, meta=None, **kw):
         if meta is not None:           # 乾淨結束 + 嚴格解析 + 非空 reason 才採信
             meta["finish_reason"] = "stop"
+            meta["input_completeness"] = "complete"   # 端點回報讀完了
         return f'{{"who_is_wrong": "{who}", "reason": "理由"}}'
 
     monkeypatch.setattr(spec_exec, "run_agent", fake)

@@ -1073,6 +1073,7 @@ def review(monkeypatch, tmp_path):
         state["prompt"] = user
         if kw.get("meta") is not None:      # 模擬正常端點:乾淨結束
             kw["meta"]["finish_reason"] = "stop"
+            kw["meta"]["input_completeness"] = "complete"   # 端點回報讀完了
         return json.dumps({"summary": "沒有問題", "findings": []}, ensure_ascii=False)
 
     monkeypatch.setattr(spec_exec, "generate_cases", fake_generate)

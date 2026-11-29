@@ -124,13 +124,21 @@ def _others(report):
     return [f for f in report["findings"] if f.get("title") != TITLE]
 
 
-STOP = {"finish_reason": "stop", "completion_tokens": 500}
-LENGTH = {"finish_reason": "length", "completion_tokens": LIMIT}
+# 端點回報讀完了輸入(run_agent 依讀入量判斷後記下的);這幾個測試看的是輸出那一側
+READ = {"input_completeness": "complete"}
+STOP = {"finish_reason": "stop", "completion_tokens": 500, **READ}
+LENGTH = {"finish_reason": "length", "completion_tokens": LIMIT, **READ}
 # run_agent 沒有回填讀入量、總量與「沒回報用量的輪數」時,這四個欄位是 None
 NO_USAGE = {"prompt_tokens": None, "prompt_tokens_total": None,
             "completion_tokens_total": None, "rounds_without_usage": None}
 # 模型呼叫沒有失敗時,failed 是 None
 NOT_FAILED = {"failed": None}
+# 輸入讀完了時,input_completeness 是 complete、input_detail 沒有紀錄(STOP/LENGTH 沒帶)
+INPUT_WHOLE = {"input_completeness": "complete", "input_detail": None}
+# 每一份 _output_meta 都有的基本欄位:之後再加鍵只改這一處
+BASE = {**NO_USAGE, **NOT_FAILED, **INPUT_WHOLE}
+# 端點什麼都沒回報(沒有讀入量)時,輸入是無法確認
+BASE_UNREAD = {**NO_USAGE, **NOT_FAILED, "input_completeness": "unknown", "input_detail": None}
 
 
 # ─────────────────── 對照組:沒有截斷時行為不變 ───────────────────
@@ -149,7 +157,7 @@ def test_沒有截斷時不補任何東西而且照常自動放行(review):
     assert report["_output_meta"] == {"finish_reason": "stop", "completion_tokens": 500,
                                       "max_output_tokens": LIMIT, "truncated": False,
                                       "completeness": "complete", "exhausted": False,
-                                      **NO_USAGE, **NOT_FAILED}
+                                      **BASE}
 
 
 def test_端點什麼都沒回報時當成無法確認並交人工(review):
@@ -162,12 +170,13 @@ def test_端點什麼都沒回報時當成無法確認並交人工(review):
     assert report["_output_meta"] == {"finish_reason": None, "completion_tokens": None,
                                       "max_output_tokens": LIMIT, "truncated": False,
                                       "completeness": "unknown", "exhausted": False,
-                                      **NO_USAGE, **NOT_FAILED}
+                                      **BASE_UNREAD}
 
 
 def test_完整時不補且自動放行(review):
     """乾淨結束(stop)且用量沒到頂 = 完整 → 不補、照常自動放行。"""
-    report, _, _ = review(CLEAN_REPORT, {"finish_reason": "stop", "completion_tokens": LIMIT - 1})
+    report, _, _ = review(CLEAN_REPORT, {"finish_reason": "stop", "completion_tokens": LIMIT - 1,
+                                         **READ})
     assert _cut_findings(report) == [] and _unknown_findings(report) == []
     assert report["decision"] == "auto_approved"
 
@@ -211,7 +220,7 @@ def test_截斷時補一條_major_並擋下自動放行(review):
     assert report["_output_meta"] == {"finish_reason": "length", "completion_tokens": LIMIT,
                                       "max_output_tokens": LIMIT, "truncated": True,
                                       "completeness": "truncated", "exhausted": False,
-                                      **NO_USAGE, **NOT_FAILED}
+                                      **BASE}
 
 
 def test_加這一步不會改到其他_finding(review):
@@ -342,22 +351,24 @@ def test_截斷的判斷(meta, limit, expected):
 
 
 def test_測資生成與主審查用同一個完整度判斷(monkeypatch):
-    """端點碰到上限卻回 `stop` 時,兩邊都要當成截斷;判斷只有一份(output_completeness),
-    改一邊另一邊跟著變。"""
+    """端點碰到上限卻回 `stop` 時,兩邊都要當成截斷;判斷只有一份(agent.call_incomplete 裡的
+    output_completeness),改一邊另一邊跟著變。"""
     cfg = load_config()
     limit = cfg.role_profile("testgen").max_output_tokens
     calls = []
 
     async def fake_run_agent(cfg_, profile, system, user, hub=None, **kw):
         calls.append(1)
-        kw["meta"].update({"finish_reason": "stop", "completion_tokens": limit})
+        kw["meta"].update({"finish_reason": "stop", "completion_tokens": limit, **READ})
         return json.dumps({"schema_ddl": [], "conditions": [{"id": "C1"}], "cases": []})
 
     monkeypatch.setattr(spec_exec, "run_agent", fake_run_agent)
     plan, gaps, _ = asyncio.run(spec_exec.generate_cases(cfg, "R-999", "規格", max_attempts=2))
     assert len(calls) == 2 and plan["cases"] == []
     assert "截斷" in gaps[0] and "2/2" in gaps[0]
-    assert spec_exec.output_completeness is agent.output_completeness
+    # 測資生成、仲裁、冷讀、起草、對照組都只看 call_incomplete(輸出與輸入一起),主審查也用同一份
+    assert spec_exec.call_incomplete is agent.call_incomplete
+    assert pipeline.call_incomplete is agent.call_incomplete
     assert pipeline.output_completeness is agent.output_completeness
 
 
@@ -404,7 +415,7 @@ def test_稽核紀錄照端點回報的記_結束原因截到固定長度():
     assert record == {"finish_reason": "eos", "completion_tokens": 500,
                       "max_output_tokens": LIMIT, "truncated": False,
                       "completeness": "unknown", "exhausted": False,
-                      **NO_USAGE, **NOT_FAILED}
+                      **BASE_UNREAD}
     long = pipeline._output_meta_record({"finish_reason": "x" * 1000}, LIMIT)["finish_reason"]
     assert long == "x" * pipeline._FINISH_REASON_MAX
     json.dumps(record)      # 一定能序列化(評測會把整份報告寫成檔)
@@ -463,3 +474,31 @@ def test_模型自己輸出同標題的info_會被程式的取代(review):
                        "title": pipeline._EXHAUSTED_TITLE, "detail": "x", "citations": []}]},
         EXHAUSTED, LIMIT)
     assert [f["severity"] for f in _exhausted_findings(report)] == ["major"]
+
+
+# ─────────────────── 主審查沒跑完是「沒跑完」,不是缺陷(#172 要修的 5) ───────────────────
+
+_NEAR = {"input_completeness": "truncated",
+         "input_detail": {"round": 1, "prompt_tokens": 32768, "estimated_tokens": 43135,
+                          "sent_chars": 49403, "num_ctx": 32768,
+                          "reason": "讀入量加上輸出上限超過上下文,前面的內容可能被端點截掉"}}
+
+
+@pytest.mark.parametrize("meta", [
+    {"finish_reason": "stop", "completion_tokens": 500, **_NEAR},                       # 中文規格為主
+    {"finish_reason": "stop", "completion_tokens": 500, **_NEAR,
+     "input_detail": {**_NEAR["input_detail"], "estimated_tokens": 50601, "sent_chars": 151803}},  # 純 SQL
+    {"finish_reason": "stop", "completion_tokens": 500},                                # 沒回報讀入量
+    LENGTH,                                                                             # 輸出被截斷
+    {"finish_reason": None, "completion_tokens": None, **READ},                         # 沒回報結束原因
+    {**EXHAUSTED, **READ},                                                              # 用完回合
+], ids=["中文規格為主", "純SQL", "沒回報讀入量", "輸出被截斷", "沒回報結束原因", "用完回合"])
+def test_主審查沒跑完_記成待驗證_不扣分不放行(review, meta):
+    """沒讀到全部的 MR、輸出被切、用完回合,模型說「沒問題」都不是對整個 MR 的結論:帶 stage,
+    review_incomplete 認得到(CI 那條路是沒有結論 5,不是審完了 3);不扣分,作者不會以為自己的
+    SQL 有問題;決策不是自動放行。"""
+    report, _, _ = review(CLEAN_REPORT, meta)
+    main = [f for f in report["findings"] if f.get("stage") == pipeline.MAIN_REVIEW_STAGE]
+    assert main and set(pipeline.review_incomplete(report)) >= {f["title"] for f in main}
+    assert report["decision"] != "auto_approved"
+    assert report["score"] == 100, "待驗證不扣分"

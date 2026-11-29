@@ -33,7 +33,8 @@ from datetime import datetime
 from decimal import Decimal
 
 from toolbox.gitlab import UNAVAILABLE_TEXT, fetch_file
-from .agent import (LlmNoTimeLeft, extract_json, is_timeout, output_completeness, run_agent,
+from .agent import (CALL_INCOMPLETE_TEXT, CALL_INPUT_KINDS, CALL_OUTPUT_TRUNCATED, CALL_OUTPUT_UNKNOWN,
+                    LlmNoTimeLeft, call_incomplete, extract_json, is_timeout, run_agent,
                     strict_json_object)
 from .config import Config, PKG_ROOT, check_config_file, env_int, env_text
 from .error_text import error_label
@@ -1028,6 +1029,7 @@ async def generate_cases(cfg: Config, spec_code: str, spec_text: str,
     timed_out = False       # 有一次是時間到了(請求逾時或剩的時間不夠):失敗時記成這一環節沒跑完
     truncated = 0
     malformed = 0
+    input_incomplete = None  # 輸入沒讀完(或無法確認)的那一種:再送一樣的規格也一樣,不重試
     answered = 0            # 模型有回應的次數:有過回應就不是環境的問題
     filling = False          # 這一輪送出去的是「只補缺的」還是整份重來
     fill_batch = _FILL_BATCH # 補缺的批量;一旦被截斷就減半(見下方 length 分支)
@@ -1070,9 +1072,16 @@ async def generate_cases(cfg: Config, spec_code: str, spec_text: str,
         # 它其實是被硬切的殘骸。實測 RETAIL_M1:finish_reason=length、
         # completion_tokens 剛好 8192、輸出斷在一個數字中間,但照樣解析成功,
         # 案例從應有的 46 個掉到 9 個——而那 9 個會被當成正常結果收下。
+        # 輸入沒讀完(prompt 開頭被端點截掉,或無法確認讀完):模型只照剩下的規格出條件與案例,
+        # 執行驗證照樣可能全部通過 —— 結果不收。再送一次也是同一份規格,不重試;之前已經有可用的
+        # 計畫就用它,沒有就記成這一環節沒跑完(見 run_spec_exec)。
+        incomplete = call_incomplete(meta, profile)
+        if incomplete in CALL_INPUT_KINDS:
+            input_incomplete = incomplete
+            break
         # 被截斷,或端點沒回報結束原因(無法確認完整)→ 這次結果一律不可信,重試。
         # 「無法確認」比照截斷:沒有依據說它完整就不收,不然沒回報的端點會讓殘骸被收下。
-        if output_completeness(meta, profile.max_output_tokens) != "complete":
+        if incomplete in (CALL_OUTPUT_TRUNCATED, CALL_OUTPUT_UNKNOWN):
             truncated += 1
             if filling and best is not None:
                 # **補缺的回應被截斷 → 這一批要得太多,下次少要一點。**
@@ -1198,8 +1207,11 @@ async def generate_cases(cfg: Config, spec_code: str, spec_text: str,
     # 每一次都是呼叫失敗(模型一次都沒有回應):環境的問題,跟時間到了一樣記成這一環節沒跑完。
     # 有過回應(被截斷、格式錯、內容不能用)就不是:那是模型或規格的問題,重試不一定會好,照舊交人工
     call_failed = llm_error is not None and not answered
+    if input_incomplete is not None:
+        # 輸入沒讀完:不是測資或模型的問題,是這一環節沒有可信的結果(呼叫端記成帶 stage 的 finding)
+        reason = f"測資生成失敗(模型{CALL_INCOMPLETE_TEXT[input_incomplete]})"
     return ({"schema_ddl": [], "conditions": [], "cases": [], "timed_out": timed_out,
-             "call_failed": call_failed}, [reason], [])
+             "call_failed": call_failed, "input_incomplete": input_incomplete}, [reason], [])
 
 
 # ------------------------------------------------------------------ 2. 確定性執行
@@ -1646,8 +1658,8 @@ def _arbiter_inconclusive(why: str, kind: str) -> dict:
     """仲裁「沒有結論」:不是 testdata、也不是 sql,而是第三種狀態。
 
     `who_is_wrong` 給 None(不借用 sql);`inconclusive` 為旗標;`why_kind` 記是哪一種
-    不確定(truncated / unknown / not_single_object / bad_verdict / missing_reason /
-    call_failed),留在回傳結果與報告裡,不只剩說明文字。run_spec_exec 收到這種會落成
+    不確定(truncated / unknown / input_truncated / input_unknown / not_single_object /
+    bad_verdict / missing_reason / call_failed),留在回傳結果與報告裡,不只剩說明文字。run_spec_exec 收到這種會落成
     帶 stage 的 review_incomplete finding(標題跟「確定 SQL 錯」分開),決策交人工。"""
     return {"who_is_wrong": None, "inconclusive": True, "why_kind": kind,
             "reason": f"仲裁沒有結論:{why}"}
@@ -1711,8 +1723,8 @@ async def _arbitrate_call(cfg: Config, profile, spec_text: str, sql: str,
                           mismatch: dict, *, mask: bool) -> dict:
     """呼叫仲裁一次,回三態 verdict(確定 testdata/sql 或 _arbiter_inconclusive)。
 
-    只有「確定」才採信 testdata/sql,確定要同時滿足:輸出完整(output_completeness 是
-    "complete":被截斷或「沒回報結束原因」都不算)+ 整段剛好一個 JSON 物件無重複鍵
+    只有「確定」才採信 testdata/sql,確定要同時滿足:輸出完整而且輸入讀完了(call_incomplete 是
+    None:被截斷、被截掉開頭或無法確認都不算)+ 整段剛好一個 JSON 物件無重複鍵
     (strict_json_object,不走 json-repair)+ who 合法 + reason 非空。少任何一項都是
     「沒有結論」。"""
     user = _arbiter_prompt(spec_text, sql, mismatch, mask=mask)
@@ -1722,19 +1734,19 @@ async def _arbitrate_call(cfg: Config, profile, spec_text: str, sql: str,
                               use_tools=False, verbose=False, meta=meta)
     except Exception as e:   # LLM 傳輸層失敗 → 沒有結論(交人工),不炸管線
         return _arbiter_inconclusive(f"仲裁 LLM 呼叫失敗:{type(e).__name__}", "call_failed")
-    completeness = output_completeness(meta, profile.max_output_tokens)
+    incomplete = call_incomplete(meta, profile)
     d = strict_json_object(raw)
     who = d.get("who_is_wrong") if d else None
     reason = d.get("reason") if d else None
-    if (completeness == "complete" and d is not None
+    if (incomplete is None and d is not None
             and who in ("testdata", "sql")
             and isinstance(reason, str) and reason.strip()):
         return {"who_is_wrong": who, "reason": reason}   # 確定:testdata→剔除、sql→major
     # 沒有結論:分出是哪一種不確定(留在回傳結果與報告裡,不要只剩說明文字)
-    if completeness == "truncated":
-        why, kind = "輸出被長度上限切斷", "truncated"
-    elif completeness == "unknown":
-        why, kind = "端點沒有回報結束原因,無法確認輸出完整", "unknown"
+    # 輸出或輸入不完整(含無法確認):讀到殘缺的規格,判出來的「確定」也不可信
+    if incomplete is not None:
+        why = CALL_INCOMPLETE_TEXT[incomplete]
+        kind = {CALL_OUTPUT_TRUNCATED: "truncated", CALL_OUTPUT_UNKNOWN: "unknown"}.get(incomplete, incomplete)
     elif d is None:
         why, kind = "輸出不是乾淨的單一 JSON 物件(前後有雜訊/多個物件/重複鍵/無法解析)", "not_single_object"
     elif who not in ("testdata", "sql"):
@@ -2593,12 +2605,18 @@ async def run_spec_exec(cfg: Config, hub, mr: dict,
             plan, snapshots, datetime.strptime(WIN_START, "%Y-%m-%d"))
         dropped_cases += snap_dropped
         coverage_gaps = list(coverage_gaps) + snap_gaps
-    if not plan["cases"] and (plan.get("timed_out") or plan.get("call_failed")):
-        why = ("測資生成的模型呼叫逾時,或剩的時間不夠再送一次" if plan.get("timed_out")
-               else "測資生成的模型呼叫每一次都失敗(連不上、端點錯誤或拒絕請求),沒有任何輸出")
-        findings.append(_unfinished(path, STAGE_GENERATE_NAME, why,
-                                    None if plan.get("timed_out")
-                                    else f"[{STAGE_GENERATE_NAME}] 審查未完整(模型呼叫失敗)"))
+    if not plan["cases"] and (plan.get("timed_out") or plan.get("call_failed")
+                              or plan.get("input_incomplete")):
+        if plan.get("input_incomplete"):
+            why = (f"測資生成的模型{CALL_INCOMPLETE_TEXT[plan['input_incomplete']]};只照讀到的那部分"
+                   "規格出的測資,執行驗證就算全部通過也不能當成依規格驗過")
+            title = f"[{STAGE_GENERATE_NAME}] 審查未完整(輸入沒有讀完)"
+        elif plan.get("timed_out"):
+            why, title = "測資生成的模型呼叫逾時,或剩的時間不夠再送一次", None
+        else:
+            why = "測資生成的模型呼叫每一次都失敗(連不上、端點錯誤或拒絕請求),沒有任何輸出"
+            title = f"[{STAGE_GENERATE_NAME}] 審查未完整(模型呼叫失敗)"
+        findings.append(_unfinished(path, STAGE_GENERATE_NAME, why, title))
         return {"passed": False, "spec_code": spec_code,
                 "conditions": plan["conditions"], "coverage_gaps": coverage_gaps,
                 "case_results": [], "dropped_cases": dropped_cases,
