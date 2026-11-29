@@ -517,6 +517,36 @@ def _rows_fit_ddl(rows, cols_by_table: dict[str, list[dict]]) -> str:
 CHECK_SQL_DROPPED = "_check_sql_dropped"
 
 
+def _shape_check_structure(plan: dict, ddl: list) -> tuple[dict, list[str], list[dict]]:
+    """結構路徑的計畫(凍結檔讀回來、評測腳本自己組的):案例是程式照結構產生的,標籤是結構裡的
+    元素(`B1-r`、`total@B1`),不是條件編號,不能照模型寫的案例那套檢查(會整份被剔除)。只檢查
+    案例的形狀與資料灌不灌得進資料表定義;生成方式與結構原樣留著,執行時才知道不做標籤檢查。"""
+    gaps, dropped, cases = [], [], []
+    cols_by_table = _ddl_columns(ddl)
+    for c in plan.get("cases") or []:
+        ok = (isinstance(c, dict) and isinstance(c.get("case_id"), str) and c["case_id"]
+              and isinstance(c.get("expect_flagged"), bool) and isinstance(c.get("rows"), list)
+              and all(isinstance(r, list) and r for r in c["rows"]))
+        why = "形狀不合法(結構路徑的案例要有 case_id、expect_flagged 與 rows)" if not ok else \
+            _rows_fit_ddl(c["rows"], cols_by_table)
+        if why:
+            dropped.append({"case": c, "reason": why if not ok else f"資料與表定義不符({why})"})
+            continue
+        cases.append({**c, "condition_id": str(c.get("condition_id") or ""),
+                      "direction": "true" if c["expect_flagged"] else "false",
+                      "note": str(c.get("note") or "")})
+    if not ddl:
+        gaps.append("無合法 schema_ddl")
+    if not cases:
+        gaps.append("結構路徑的計畫沒有可用的案例")
+    conds = [c for c in plan.get("conditions") or [] if isinstance(c, dict) and c.get("id")]
+    out = {"schema_ddl": ddl, "conditions": conds, "cases": cases,
+           "generation": spec_struct.GENERATION_STRUCTURE}
+    if isinstance(plan.get("structure"), list):
+        out["structure"] = [str(x) for x in plan["structure"]]
+    return out, gaps, dropped
+
+
 def _shape_check(plan: dict) -> tuple[dict, list[str], list[dict]]:
     """確定性檢查測資計畫:JSON 形狀 + 逐條件 true/false 覆蓋。
     回傳 (清洗後 plan, coverage_gaps, dropped_malformed)。"""
@@ -524,6 +554,8 @@ def _shape_check(plan: dict) -> tuple[dict, list[str], list[dict]]:
     if not isinstance(plan, dict):
         return {"schema_ddl": [], "conditions": [], "cases": []}, ["整份計畫非 JSON 物件"], []
     ddl = [d for d in plan.get("schema_ddl", []) if isinstance(d, str) and _DDL_OK.match(d)]
+    if plan.get("generation") == spec_struct.GENERATION_STRUCTURE:
+        return _shape_check_structure(plan, ddl)
     conds = []
     for c in plan.get("conditions", []):
         if not (isinstance(c, dict) and c.get("id") and c.get("desc")):

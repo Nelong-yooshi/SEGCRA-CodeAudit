@@ -67,7 +67,13 @@ def _sha(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()[:12]
 
 
-def _prompt_hash() -> str:
+def _prompt_hash(generation: str | None = None) -> str:
+    """測資生成的 prompt 的雜湊,照生成方式選:結構路徑是抽結構的 prompt(欄位說明與範例),
+    原本的做法(或沒記生成方式的舊檔)是 TESTGEN 的 system prompt。改了哪一邊的 prompt,
+    只有那種生成方式的凍結檔對不上。"""
+    if generation == "structure":
+        from orchestrator import spec_struct
+        return _sha(spec_exec.STRUCTURE_SYSTEM + spec_struct.build_prompt("", {}))
     return _sha(spec_exec.testgen_system())
 
 
@@ -96,7 +102,8 @@ def stale_reason(spec_code: str, spec_text: str, *, model: str) -> str | None:
     except (json.JSONDecodeError, OSError) as e:
         return f"凍結檔讀不起來({type(e).__name__})"
     for label, got, want in (("規格內容", data.get("spec_sha256"), _sha(spec_text)),
-                             ("TESTGEN prompt", data.get("prompt_sha256"), _prompt_hash()),
+                             ("測資生成 prompt", data.get("prompt_sha256"),
+                              _prompt_hash(data.get("generation"))),
                              ("模型", data.get("model"), model)):
         if got != want:
             return f"{label}對不上(凍結檔 {got} / 現在 {want})"
@@ -115,7 +122,7 @@ def load(spec_code: str, spec_text: str, *, model: str) -> dict | None:
     except (json.JSONDecodeError, OSError):
         return None
     if (data.get("spec_sha256") != _sha(spec_text)
-            or data.get("prompt_sha256") != _prompt_hash()
+            or data.get("prompt_sha256") != _prompt_hash(data.get("generation"))
             or data.get("model") != model):
         return None
     return data.get("plan")
@@ -153,7 +160,7 @@ def save(spec_code: str, spec_text: str, plan: dict, gaps: list[str],
     _path(spec_code).write_text(json.dumps({
         "spec_code": spec_code,
         "spec_sha256": _sha(spec_text),
-        "prompt_sha256": _prompt_hash(),
+        "prompt_sha256": _prompt_hash(generation),
         "generated_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
         "profile": profile,
         "model": model,

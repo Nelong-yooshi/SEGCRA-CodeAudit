@@ -7864,5 +7864,22 @@ MUTANTS.update({
      '                ):'),
 })
 
+
+# ---- #56 第 7 項:結構路徑的測資經過形狀檢查、凍結後讀得回來
+MUTANTS.update({
+ '結構評測:形狀檢查照模型案例那套(結構測資整份被剔除)': ("spec_exec.py",
+     '    if plan.get("generation") == spec_struct.GENERATION_STRUCTURE:\n        return _shape_check_structure(plan, ddl)',
+     '    if False:\n        return _shape_check_structure(plan, ddl)'),
+ '結構評測:形狀檢查丟掉生成方式': ("spec_exec.py",
+     '    out = {"schema_ddl": ddl, "conditions": conds, "cases": cases,\n           "generation": spec_struct.GENERATION_STRUCTURE}',
+     '    out = {"schema_ddl": ddl, "conditions": conds, "cases": cases}'),
+ '結構評測:灌不進的案例照收': ("spec_exec.py",
+     '        if why:\n            dropped.append({"case": c, "reason": why if not ok else f"資料與表定義不符({why})"})',
+     '        if not ok:\n            dropped.append({"case": c, "reason": why if not ok else f"資料與表定義不符({why})"})'),
+ '凍結:prompt 雜湊不看生成方式': ("../eval/testdata_cache.py",
+     '    if generation == "structure":\n        from orchestrator import spec_struct',
+     '    if False:\n        from orchestrator import spec_struct'),
+})
+
 if __name__ == "__main__":
     sys.exit(main())

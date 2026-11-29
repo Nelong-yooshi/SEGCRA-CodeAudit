@@ -451,3 +451,60 @@ def test_結構路徑不符時標出對應的結構條目(monkeypatch):
     r = _run_exec(monkeypatch, plan, mismatch_ids={edge["case_id"]})
     [f] = [f for f in r["findings"] if f["title"] == "執行驗證失敗:實作與規格行為不符"]
     assert "對應結構:" in f["detail"] and "分支 1:total ≥ 500000" in f["detail"]
+
+
+# ─────────────────── 7. 評測:凍結的結構測資讀得回來(#56 第 7 項) ───────────────────
+
+def _struct_plan():
+    return spec_struct.build_plan(spec_struct.norm_ir(copy.deepcopy(EXAMPLE_R140)), R140_SPEC)[0]
+
+
+def test_形狀檢查留著結構路徑的案例與生成方式():
+    """結構路徑的案例標籤是結構裡的元素,不是條件編號:照模型寫的案例那套檢查會整份被剔除,
+    生成方式也被丟掉,讀回來就變成模型寫的、要做標籤檢查(每個案例都成了待驗證)。"""
+    plan = _struct_plan()
+    got, gaps, dropped = spec_exec._shape_check(copy.deepcopy(plan))
+    assert len(got["cases"]) == len(plan["cases"]) and dropped == [] and gaps == []
+    assert got["generation"] == spec_struct.GENERATION_STRUCTURE and got["structure"] == plan["structure"]
+
+
+def test_結構路徑的案例灌不進資料表定義時照樣剔除():
+    plan = _struct_plan()
+    plan["cases"][0]["rows"] = [["txn_log", "不是數字", "2026-06-01 10:00:00", "OP01", "1", "Y", None, None]]
+    plan["cases"][1] = {"case_id": "S001"}            # 形狀不對
+    got, _, dropped = spec_exec._shape_check(plan)
+    assert len(got["cases"]) == len(plan["cases"]) - 2 and len(dropped) == 2
+
+
+import sys as _sys                                     # noqa: E402
+_sys.path.insert(0, str(PKG_ROOT / "eval"))
+import testdata_cache                                   # noqa: E402
+
+
+def test_凍結的結構測資讀回來還是結構路徑(monkeypatch, tmp_path):
+    monkeypatch.setattr(testdata_cache, "CACHE_DIR", tmp_path)
+    plan = _struct_plan()
+    testdata_cache.save("R-140", R140_SPEC, plan, [], profile="testgen", model="m", generation="structure")
+    assert testdata_cache.load("R-140", R140_SPEC, model="m") == plan
+
+    async def never(*a, **kw):
+        raise AssertionError("有凍結檔就不該現場生成")
+
+    class Cfg:
+        def role_profile(self, _):
+            return type("P", (), {"model": "m"})()
+
+    got, gaps, _ = asyncio.run(testdata_cache.wrap(never)(Cfg(), "R-140", R140_SPEC))
+    assert got["generation"] == spec_struct.GENERATION_STRUCTURE and len(got["cases"]) == len(plan["cases"])
+
+
+def test_凍結檔的_prompt_雜湊照生成方式選(monkeypatch, tmp_path):
+    """改了抽結構的 prompt,只有結構路徑的凍結檔對不上;改了 TESTGEN 的,只有模型寫的對不上。"""
+    monkeypatch.setattr(testdata_cache, "CACHE_DIR", tmp_path)
+    testdata_cache.save("R-140", R140_SPEC, _struct_plan(), [], profile="t", model="m", generation="structure")
+    model_plan = {**_MODEL_PLAN}
+    testdata_cache.save("R-999", "規格", model_plan, [], profile="t", model="m", generation="model_cases")
+    monkeypatch.setattr(spec_struct, "SCHEMA_TEXT", spec_struct.SCHEMA_TEXT + "(改過)")
+    assert testdata_cache.load("R-140", R140_SPEC, model="m") is None
+    assert "測資生成 prompt" in testdata_cache.stale_reason("R-140", R140_SPEC, model="m")
+    assert testdata_cache.load("R-999", "規格", model="m") == model_plan
