@@ -7805,7 +7805,7 @@ UP = "upstream_tables.py"
 MUTANTS.update({
  "上游說明:不附": (UP,
      r'    result.spec_text = result.spec_text.rstrip("\n") + "\n\n" + _context_section(' + NL
-     + '        reads, defs, snaps, reads_valid_from, TEST_DATE)',
+     + '        reads, defs, snaps, reads_valid_from, TEST_DATE, _required_names(collected, result.spec_text))',
      '    result.spec_text = result.spec_text'),
  "上游說明:附了更上層的": (UP,
      '    defs = [(name, kind, sql) for name, _table, kind, _file, sql in order if name in direct]',
@@ -8177,6 +8177,25 @@ MUTANTS.update({
  "拉鏈表補欄位:不記補了幾格": (SE,
      '    return {**plan, "cases": kept, "snapshot_filled": filled}, dropped, gaps',
      '    return {**plan, "cases": kept, "snapshot_filled": 0}, dropped, gaps'),
+})
+
+# 給測資生成的說明逐張寫出一定要有資料的表
+MUTANTS.update({
+ "上游說明:不寫一定要有資料的表": (UT,
+     '             *_required_line(reads, required),',
+     '             *_required_line(reads, None),'),
+ "上游說明:可以不放的也寫成一定要放": (UT,
+     '    req = [r for r in reads if r.lower() in required]',
+     '    req = list(reads)'),
+ "上游說明:不寫可以不放的": (UT,
+     '    if opt:' + NL + '        lines.append("- " + "、".join(opt)',
+     '    if False:' + NL + '        lines.append("- " + "、".join(opt)'),
+ "上游說明:算不出來時照樣逐張寫": (UT,
+     '    return _required_tables(sql, {"schema_ddl": ddl}) or None',
+     '    return _required_tables(sql, {"schema_ddl": ddl})'),
+ "上游說明:不傳展開後的 SQL": (UT,
+     'TEST_DATE, _required_names(collected, result.spec_text))',
+     'TEST_DATE, _required_names("", result.spec_text))'),
 })
 
 if __name__ == "__main__":

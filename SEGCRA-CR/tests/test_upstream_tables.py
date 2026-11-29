@@ -767,3 +767,24 @@ def test_整條審查_用到_run_started_at_時記的原因是_run_started_at_�
 ])
 def test_哪些原因是_model_本身不能驗(why, want):
     assert upstream_tables._model_blocked(why) is want
+
+
+def test_說明逐張寫出命中案例一定要放資料的表(in_process):
+    mart = ("SELECT s.account_no FROM {{ ref('stg_a') }} s JOIN {{ ref('snap_acct') }} n "
+            "ON n.account_no = s.account_no LEFT JOIN {{ source('raw', 'transactions') }} t "
+            "ON t.account_no = s.account_no WHERE n.dbt_valid_to IS NULL AND s.amount >= 100000\n")
+    text = _build({**FILES, "models/mrt_BIG.sql": mart}).spec_text
+    assert "少一張規則就查不出來:snap_acct、stg_a。" in text
+    assert "transactions:規則有讀,但不一定要有資料" in text
+
+
+def test_算不出一定要有資料的表時用籠統的說法():
+    assert upstream_tables._required_line(["a", "b"], None) == [
+        "- 讓規則命中的案例,規則需要的每張表都要放到那筆資料。"]
+    assert upstream_tables._required_names("", SPEC) is None
+    assert upstream_tables._required_names("SELECT FROM ((", SPEC) is None
+
+
+def test_每張都一定要有資料時不寫可以不放的那句():
+    lines = upstream_tables._required_line(["a", "b"], {"a", "b"})
+    assert len(lines) == 1 and "a、b" in lines[0]

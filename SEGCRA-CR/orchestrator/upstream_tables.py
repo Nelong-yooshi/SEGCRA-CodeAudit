@@ -498,8 +498,41 @@ def _snapshot_notes(snaps: list, reads_valid_from: bool, test_date: str) -> list
     return lines
 
 
+def _required_line(reads: list, required) -> list:
+    """命中的案例一定要放資料的表。required 是 None 時(算不出來)用籠統的說法。
+
+    真模型實測(gemma,15 次):說明只寫「規則需要的每張表都要放」時,模型 15 次都沒在原始表放資料
+    (規則 INNER JOIN 它,正確與埋錯的 SQL 都撈不到,埋錯的版本一次都沒驗出來)。所以由程式算出
+    哪幾張一定要有資料(spec_exec._required_tables:最外層的 FROM 與 INNER / CROSS JOIN,沿 CTE 找),
+    逐張寫出來;其他讀到的表(NOT EXISTS、LEFT JOIN 讀的)寫明可以不放。"""
+    if required is None:
+        return ["- 讓規則命中的案例,規則需要的每張表都要放到那筆資料。"]
+    req = [r for r in reads if r.lower() in required]
+    opt = [r for r in reads if r.lower() not in required]
+    lines = []
+    if req:
+        lines.append("- 讓規則命中的案例,下面每一張表都一定要放這筆資料(同一個 key,例如同一個帳號),"
+                     "少一張規則就查不出來:" + "、".join(req) + "。")
+    if opt:
+        lines.append("- " + "、".join(opt) + ":規則有讀,但不一定要有資料(多半是排除條件);讓規則命中的案例"
+                     "不要在這裡放會排除它的資料。")
+    return lines
+
+
+def _required_names(sql: str, spec_text: str):
+    """規則要輸出一列時一定要有資料的表(小寫名稱);算不出來回 None。"""
+    from .spec_exec import _required_tables      # 延後匯入:spec_exec 也延後匯入這裡
+    try:
+        ddl = _spec_ddl(spec_text)
+    except UpstreamError:
+        return None
+    if not (isinstance(sql, str) and sql.strip()):
+        return None
+    return _required_tables(sql, {"schema_ddl": ddl}) or None
+
+
 def _context_section(reads: list, defs: list, snaps: list = (), reads_valid_from: bool = False,
-                     test_date: str = "") -> str:
+                     test_date: str = "", required=None) -> str:
     """給測資生成看的一段:要驗的 model 讀哪幾張表、直接讀的上游各自怎麼來、各表的資料要一致。
 
     測資生成只看得到規格與表結構。真模型實測時,它把資料放進看起來像明細的表,規則直接讀的加總表
@@ -507,7 +540,7 @@ def _context_section(reads: list, defs: list, snaps: list = (), reads_valid_from
     寫明不要拆成條件。reads 是表名,defs 是 [(名稱, 種類, 展開後的 SQL)](只有直接讀的上游)。"""
     lines = [CONTEXT_HEADING, "",
              "要驗的 model 直接讀這幾張表:" + "、".join(reads) + "。上游 model 不會執行,測資直接放進這些表。",
-             "- 讓規則命中的案例,規則需要的每張表都要放到那筆資料。",
+             *_required_line(reads, required),
              "- 同一筆業務資料在各表要一致:下面是每張上游表怎麼從其他表算出來的,照它推算各表的值"
              "(例如加總表的金額要等於明細表的合計;snapshot 的 dbt_valid_to 是 NULL 的那列是目前有效的資料)。",
              "- 下面的定義只說明表怎麼來,不是需求,不要拆成條件。",
@@ -544,7 +577,7 @@ def build(path: str, source: str, spec_text: str, database: str, project_kwargs:
     known = {**{k: f"[dbo].[{d.name}]" for k, d in repo.items()}, **tables}
     snapshots = find_snapshots(project)
     certain = tuple(sorted((n, s.table) for n, s in snapshots.items() if s.reason is None))
-    missing, why, _ = upstream_refs(path, source, known, database, project_kwargs, certain)
+    missing, why, collected = upstream_refs(path, source, known, database, project_kwargs, certain)
     if missing is None:
         # 展開本身就不行(render_for_exec 會寫原因);是 snapshot 表名無法確定時,把為什麼寫出來
         for name, snap in snapshots.items():
@@ -610,6 +643,6 @@ def build(path: str, source: str, spec_text: str, database: str, project_kwargs:
     snaps = [t for t in result.tables if t["kind"] == "snapshot" and t["direct"]]
     reads_valid_from = "dbt_valid_from" in target_words
     result.spec_text = result.spec_text.rstrip("\n") + "\n\n" + _context_section(
-        reads, defs, snaps, reads_valid_from, TEST_DATE)
+        reads, defs, snaps, reads_valid_from, TEST_DATE, _required_names(collected, result.spec_text))
     result.snapshots = tuple((t["name"], t["table"]) for t in result.tables if t["kind"] == "snapshot")
     return result
