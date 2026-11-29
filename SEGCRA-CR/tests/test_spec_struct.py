@@ -508,3 +508,23 @@ def test_凍結檔的_prompt_雜湊照生成方式選(monkeypatch, tmp_path):
     assert testdata_cache.load("R-140", R140_SPEC, model="m") is None
     assert "測資生成 prompt" in testdata_cache.stale_reason("R-140", R140_SPEC, model="m")
     assert testdata_cache.load("R-999", "規格", model="m") == model_plan
+
+
+import check_frozen_testdata                            # noqa: E402  (eval/,上面已加進 sys.path)
+
+
+def test_評測腳本可以改用結構路徑的測資():
+    """check_frozen_testdata --structure:不讀凍結檔,用手寫或模型抽的結構產生測資(沙盒驗證用)。"""
+    plan, gaps, dropped = check_frozen_testdata.structure_plan("R-140", "手寫")
+    assert plan["generation"] == spec_struct.GENERATION_STRUCTURE and len(plan["cases"]) > 0
+    assert dropped == []
+
+
+def test_評測腳本讀模型抽的結構_檢查不過時說原因(tmp_path, capsys):
+    good = tmp_path / "raw.txt"
+    good.write_text("```json\n" + json.dumps(EXAMPLE_R140, ensure_ascii=False) + "\n```", encoding="utf-8")
+    assert check_frozen_testdata.structure_plan("R-140", str(good))[0]["cases"]
+    bad = tmp_path / "bad.json"
+    bad.write_text(json.dumps({**EXAMPLE_R140, "table": "nope"}), encoding="utf-8")
+    assert check_frozen_testdata.structure_plan("R-140", str(bad))[0] is None
+    assert "結構檢查不過" in capsys.readouterr().out
