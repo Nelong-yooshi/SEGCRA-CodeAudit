@@ -107,6 +107,8 @@
 
 ### Prompt 組裝(`orchestrator/pipeline.py`:`SYSTEM_TEMPLATE`、`USER_TEMPLATE`、`build_diff_section`)
 
+**user prompt** 的「描述」是 GitLab 畫面上看得到的說明:真實模式取 GitLab 渲染好的 `description_html` 裡看得到的文字,沒有時從原文拿掉可能看不到的部分;`get_mr_diff` 交給模型的也一樣(見 04 篇 enforce_hidden_description)。冷讀與注入掃描看原文。
+
 **system prompt**(`SYSTEM_TEMPLATE`)段落:
 
 1. 角色設定:資深資料庫工程主管,審查直接決定 MR 能否合入。
