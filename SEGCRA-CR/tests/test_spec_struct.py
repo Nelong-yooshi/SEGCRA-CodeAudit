@@ -595,7 +595,7 @@ def test_門檻內跑完整組合_沒有缺口():
     """RETAIL 三支分支(7、7、6 個條件)都在門檻內,每一個組合都做得出來。「介於」不成立有兩側,
     只試一側的話會有一堆被說成做不出來(例如 TTTTTFT:比例低於 0.60 跟出帳、入帳矛盾,高於 1.20 可以)。"""
     plan, gaps = _rm1_plan()
-    assert spec_struct.MAX_FULL_COMBINATIONS >= 256
+    assert spec_struct.MAX_FULL_COMBINATIONS >= 1024, "單支 10 個條件要跑完整組合"
     assert [len(_combo(plan, b)) for b in (1, 2, 3)] == [127, 127, 63]
     assert "TTTTTFT" in _combo(plan, 1) and "TTTTTFT" in _combo(plan, 2)
     assert _unrun(gaps) == [] and not any("做不出來" in n for n in plan["combinations"])

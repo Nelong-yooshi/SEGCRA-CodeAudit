@@ -736,7 +736,7 @@ def _other_branches_false(gen: Gen, b: dict):
 
 # 一支分支的條件真假組合:2^條件數 不超過這個數就跑完整組合,超過改用兩兩組合(任兩個條件的四種
 # 真假搭配都至少出現一次)。沒跑的組合是覆蓋缺口(執行驗證不算通過)
-MAX_FULL_COMBINATIONS = 256
+MAX_FULL_COMBINATIONS = 1024
 # 整份結構做組合案例最多試幾次(一次 = 抽一組指標值、合成一個案例)。用次數不用時間:同一份規格
 # 每次產生同一份測資。用完還沒做的組合列進覆蓋缺口
 MAX_COMBINATION_TRIES = 400_000
