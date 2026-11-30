@@ -227,7 +227,7 @@ class _Cfg:
         return _Profile()
 
 
-def _model(replies, *, finish="stop", boom=None):
+def _model(replies, *, finish="stop", boom=None, read="complete"):
     """假的 run_agent:依序回 replies;第一次呼叫丟 boom(有給的話)。記下每次的 system。"""
     calls = []
 
@@ -237,7 +237,7 @@ def _model(replies, *, finish="stop", boom=None):
             raise boom
         if meta is not None and finish:
             meta["finish_reason"] = finish
-            meta["input_completeness"] = "complete"   # 端點回報讀完了
+            meta["input_completeness"] = read
         reply = replies[min(len(calls) - 1, len(replies) - 1)]
         return reply if isinstance(reply, str) else json.dumps(reply, ensure_ascii=False)
     run.calls = calls
@@ -283,7 +283,34 @@ def test_結構路徑走不通時退回原本的做法並寫明原因(monkeypatc
 def test_抽結構的輸出不完整時退回(monkeypatch):
     run = _model([EXAMPLE_R140, _MODEL_PLAN], finish=None)
     plan, _, _ = _gen(monkeypatch, run)
-    assert "被截斷或無法確認完整" in plan["structure_skipped"]
+    assert "無法確認輸出完整" in plan["structure_skipped"]
+
+
+@pytest.mark.parametrize("read", ["truncated", "unknown"])
+def test_抽結構的輸入沒讀完_不退回不重試_記成測資生成沒跑完(monkeypatch, read):
+    """只照讀到的那部分規格整理出來的條件不能用;再送一次也一樣讀不完。"""
+    run = _model([EXAMPLE_R140, _MODEL_PLAN], read=read)
+    plan, _, _ = _gen(monkeypatch, run)
+    assert run.calls == [spec_exec.STRUCTURE_SYSTEM]
+    assert plan["cases"] == [] and plan["input_incomplete"] == f"input_{read}"
+    monkeypatch.setattr(spec_exec, "run_agent", _model([EXAMPLE_R140, _MODEL_PLAN], read=read))
+    mr = {"files": [{"path": "sql/r140.sql", "full_content": "SELECT 1"}]}
+    r = asyncio.run(spec_exec.run_spec_exec(_Cfg(), None, mr, "R-140", R140_SPEC))
+    [f] = [f for f in r["findings"] if f.get("stage")]
+    assert f["stage"] == spec_exec.STAGE_GENERATE_NAME and "輸入沒有讀完" in f["title"]
+    assert r["passed"] is False and r["structure_skipped"]
+
+
+def test_抽結構的輸出被截斷時退回原本的做法(monkeypatch):
+    calls = []
+
+    async def run(cfg, profile, system, user, hub=None, meta=None, **kw):
+        calls.append(system)
+        meta.update(finish_reason="length" if len(calls) == 1 else "stop",
+                    input_completeness="complete")
+        return json.dumps(EXAMPLE_R140 if len(calls) == 1 else _MODEL_PLAN, ensure_ascii=False)
+    plan, _, _ = _gen(monkeypatch, run)
+    assert len(calls) == 2 and "generation" not in plan and "切斷" in plan["structure_skipped"]
 
 
 def test_抽結構的模型呼叫失敗時退回_原因只寫類型(monkeypatch):

@@ -1044,8 +1044,13 @@ async def _structure_plan(cfg: Config, spec_code: str, spec_text: str,
         return spec_struct.StructResult(reason=f"抽結構的模型呼叫失敗({error_label(e)})",
                                         timed_out=is_timeout(e),
                                         no_time=isinstance(e, LlmNoTimeLeft))
-    if output_completeness(meta, profile.max_output_tokens) != "complete":
-        return spec_struct.StructResult(reason="抽結構的模型輸出被截斷或無法確認完整")
+    # 輸出與輸入一起看(跟其他呼叫模型的地方同一個判斷):輸出不完整不採用,退回原本的做法;
+    # 輸入沒讀完是只照讀到的那部分規格整理條件,記成這一環節沒跑完,不重試(見 generate_cases)
+    incomplete = call_incomplete(meta, profile)
+    if incomplete is not None:
+        return spec_struct.StructResult(
+            reason=f"抽結構的模型{CALL_INCOMPLETE_TEXT[incomplete]}",
+            input_incomplete=incomplete if incomplete in CALL_INPUT_KINDS else None)
     ir = extract_json(raw)
     if not isinstance(ir, dict):
         return spec_struct.StructResult(reason="抽結構的模型輸出不是 JSON 物件")
@@ -1092,6 +1097,11 @@ async def generate_cases(cfg: Config, spec_code: str, spec_text: str,
             # 照樣退回原本的做法,由它的重試處理。
             return ({"schema_ddl": [], "conditions": [], "cases": [], "timed_out": True,
                      "call_failed": False, "structure_skipped": st.reason}, [st.reason], [])
+        if st.input_incomplete:
+            # 跟原本的做法一樣:再送一次規格也一樣讀不完,不重試、不退回,記成這一環節沒跑完
+            return ({"schema_ddl": [], "conditions": [], "cases": [], "timed_out": False,
+                     "call_failed": False, "input_incomplete": st.input_incomplete,
+                     "structure_skipped": st.reason}, [f"測資生成失敗({st.reason})"], [])
         skipped = st.reason
     plan, gaps, dropped = await _generate_cases_model(cfg, spec_code, spec_text, profile_name,
                                                       max_attempts, seed_plan)

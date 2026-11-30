@@ -1347,3 +1347,6 @@ class StructResult:
     timed_out: bool = False
     # 剩的時間不夠、抽結構的請求沒有送出:退回原本的做法也一樣送不出去(呼叫端據此不退)
     no_time: bool = False
+    # 抽結構那次呼叫的輸入沒有讀完(agent.CALL_INPUT_KINDS 的其中一種):不採用結構,也不退回、
+    # 不重試,呼叫端記成測資生成沒跑完
+    input_incomplete: str | None = None
