@@ -28,7 +28,7 @@ import json
 import random
 import re
 from dataclasses import dataclass, field
-from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
+from decimal import ROUND_CEILING, ROUND_FLOOR, ROUND_HALF_UP, Decimal, InvalidOperation
 
 # 時間窗:跟 spec_exec.WIN_START / WIN_END 同一天(tests 鎖住兩邊一致)
 DAY = dt.date(2026, 6, 1)
@@ -285,8 +285,23 @@ def _step(ir, name) -> Decimal:
     return _unit(ir)
 
 
+def _intersect(a, b):
+    """兩個範圍 (下限, 上限或 None=沒有上限) 的交集;沒有交集回 None。"""
+    lo = max(a[0], b[0])
+    his = [h for h in (a[1], b[1]) if h is not None]
+    hi = min(his) if his else None
+    return None if hi is not None and hi < lo else (lo, hi)
+
+
+# 比例四捨五入到小數 2 位:顯示成 r 的原始值在 r ± 0.005 之內
+_ROUND = Decimal("0.005")
+
+
 class Gen:
     def __init__(self, ir: dict, seed: int):
+        self.notes: list = []                # 條件組合的說明(報告看)
+        self.made_tries = 0
+        self.unrun: list = []                # 沒跑的條件組合(覆蓋缺口)
         self.ir, self.rng = ir, random.Random(seed)
         self.n = 0
         self.seq = 0
@@ -352,6 +367,99 @@ class Gen:
         if op == "lt":
             out.append((hi, hi + w))
         return out
+
+    def ranges(self, c, truth: bool) -> list:
+        """條件成立(或不成立)時指標的取值範圍,每一側一個,不截斷:(下限, 上限),上限 None 是沒有
+        上限。端點落在指標的最小單位上(指標都不是負的)。"""
+        name, op, *a = c
+        s = _step(self.ir, name)
+        a = [D(x) for x in a]
+
+        def up(x):
+            return (x / s).to_integral_value(ROUND_CEILING) * s
+
+        def down(x):
+            return (x / s).to_integral_value(ROUND_FLOOR) * s
+        lo, hi = a[0], a[-1]
+        below, above = (Decimal(0), up(lo) - s), (down(hi) + s, None)      # 比下限小、比上限大
+        t, f = {"between": ([(up(lo), down(hi))], [below, above]),
+                "eq": ([(up(lo), down(lo))], [below, above]),
+                "le": ([(Decimal(0), down(hi))], [above]),
+                "lt": ([below], [(up(lo), None)]),
+                "ge": ([(up(lo), None)], [below]),
+                "gt": ([above], [(Decimal(0), down(hi))])}[op]
+        out = [(max(x, Decimal(0)), y) for x, y in (t if truth else f)]
+        return [(x, y) for x, y in out if y is None or y >= x]
+
+    def needs_negative(self, c, truth: bool) -> bool:
+        """這一側只有負數才成立,而這個指標(總額、餘額)實際上可以是負的。"""
+        return self.ir["metrics"][c[0]][0] in ("sum", "last") and not self.ranges(c, truth)
+
+    def branch_true(self, b) -> dict | None:
+        """這支分支全部條件成立時各指標的範圍;同一個指標的多個條件取交集,沒有交集回 None。"""
+        want = {}
+        for c in b["conds"]:
+            got = [x for r in self.ranges(c, True)
+                   if (x := _intersect(want.get(c[0], (Decimal(0), None)), r)) is not None]
+            if not got:
+                return None
+            want[c[0]] = got[0]
+        return {k: self.finite(k, v) for k, v in want.items()}
+
+    def finite(self, name, rng):
+        lo, hi = rng
+        return (lo, hi) if hi is not None else (lo, lo + self.width(name, lo, lo))
+
+    def tighten(self, want: dict) -> dict | None:
+        """範圍互相牽動的收窄:比例與它的分子分母、同一個類別的筆數與總額。確定矛盾回 None;
+        收窄之後沒有上限的才截成有限的(先截會把做得出來的截掉)。"""
+        ir, w = self.ir, dict(want)
+        free = (Decimal(0), None)
+
+        def put(name, lo=None, hi=None):
+            s = _step(ir, name)
+            lo = None if lo is None else (D(lo) / s).to_integral_value(ROUND_CEILING) * s
+            hi = None if hi is None else (D(hi) / s).to_integral_value(ROUND_FLOOR) * s
+            got = _intersect(w.get(name, free), (max(lo or Decimal(0), Decimal(0)), hi))
+            if got is None:
+                return False
+            if got != free:
+                w[name] = got
+            return True
+        for _ in range(4):
+            for rn, (_, num, den) in self.ratio_metrics.items():
+                if rn not in w:
+                    continue
+                rlo, rhi = w[rn]
+                (nlo, nhi), (dlo, dhi) = w.get(num, free), w.get(den, free)
+                if rlo <= 0 and dlo <= 0:
+                    continue                 # 分母可以是 0(比例就是 0):分子分母之間沒有限制
+                if rlo > 0 and not put(den, lo=_step(ir, den)):
+                    return None              # 比例大於 0,分母一定不是 0
+                raw_lo = max(rlo - _ROUND, Decimal(0))
+                if not put(num, lo=raw_lo * dlo,
+                           hi=None if rhi is None or dhi is None else (rhi + _ROUND) * dhi):
+                    return None
+                if not put(den, lo=None if rhi is None else nlo / (rhi + _ROUND),
+                           hi=None if nhi is None or raw_lo == 0 else nhi / raw_lo):
+                    return None
+            for cls, preds in ir["classes"].items():
+                cnt = next((k for k, v in ir["metrics"].items() if tuple(v[:2]) == ("count", cls)), None)
+                sm = next((k for k, v in ir["metrics"].items() if tuple(v[:2]) == ("sum", cls)), None)
+                if cnt is None or sm is None:
+                    continue
+                amt = ir.get("amount_col", "amount")
+                each = next((D(a) for c, op, a in preds if c == amt and op in ("gt", "ge")), Decimal(0))
+                n, total = w.get(cnt, free), w.get(sm, free)
+                if n[1] == 0 and not put(sm, hi=0):
+                    return None              # 沒有任何一筆,總額就是 0
+                if total[0] > 0 and not put(cnt, lo=1):
+                    return None              # 總額大於 0,至少有一筆
+                if each > 0 and n[0] > 0 and not put(sm, lo=each * n[0]):
+                    return None              # 每一筆至少這麼多
+                if each > 0 and total[1] is not None and not put(cnt, hi=total[1] / each):
+                    return None              # 總額只裝得下這麼多筆
+        return {k: self.finite(k, v) for k, v in w.items()}
 
     def points(self, c):
         name, op, *a = c
@@ -532,8 +640,8 @@ class Gen:
             rows += [self.row(acct, cls, a, used=used, key=key) for a in amounts]
         if not rows:
             rows.append(self.row(acct, None, used=used, key=key))
-        return {"subject": acct, "key": key, "rows": rows, "ej": [], "eod": vals.get("eod_balance"),
-                "used": used}
+        last = next((k for k, v in ir["metrics"].items() if v[0] == "last"), None)
+        return {"subject": acct, "key": key, "rows": rows, "ej": [], "eod": vals.get(last), "used": used}
 
     def fix_eod(self, case):
         if case.get("eod") is None or not self.ir.get("order_cols"):
@@ -543,9 +651,15 @@ class Gen:
             last = max(rs, key=lambda r: tuple(r[c] for c in self.ir["order_cols"]))
             last[self.ir["balance_col"]] = case["eod"]
 
+    def make_counted(self, want, tries):
+        """make,另外回傳用掉幾次。"""
+        self.made_tries = 0
+        return self.make(want, tries), self.made_tries
+
     def make(self, want, tries=400, require=None):
         ir = self.ir
         for _ in range(tries):
+            self.made_tries += 1
             vals = {}
             for name in self.base_metrics:
                 lo, hi = want.get(name) or self.broad(name)
@@ -620,8 +734,11 @@ def _other_branches_false(gen: Gen, b: dict):
 
 
 # 一支分支的條件真假組合:2^條件數 不超過這個數就跑完整組合,超過改用兩兩組合(任兩個條件的四種
-# 真假搭配都至少出現一次),並記下跑了幾個、沒跑幾個(不算覆蓋缺口:是刻意的取捨,不是沒驗到)
-MAX_FULL_COMBINATIONS = 64
+# 真假搭配都至少出現一次)。沒跑的組合是覆蓋缺口(執行驗證不算通過)
+MAX_FULL_COMBINATIONS = 256
+# 整份結構做組合案例最多試幾次(一次 = 抽一組指標值、合成一個案例)。用次數不用時間:同一份規格
+# 每次產生同一份測資。用完還沒做的組合列進覆蓋缺口
+MAX_COMBINATION_TRIES = 400_000
 
 
 def _pairwise(k: int, rng: random.Random) -> list[tuple]:
@@ -644,11 +761,44 @@ def _pairwise(k: int, rng: random.Random) -> list[tuple]:
     return rows
 
 
+def _combination_options(g: Gen, conds, bits) -> list[dict]:
+    """這組真假分配下各指標可以取的範圍,列出每一種(條件不成立有兩側時每一側都列)。同一個指標的
+    多個條件取交集;交集是空的、或收窄後確定矛盾的不列。回空清單 = 條件互相矛盾。"""
+    import itertools
+    per: dict = {}
+    for c, t in zip(conds, bits):
+        before = per.get(c[0], [(Decimal(0), None)])
+        per[c[0]] = [x for a in before for b in g.ranges(c, t) if (x := _intersect(a, b)) is not None]
+    wants = [dict(zip(per, combo)) for combo in itertools.product(*per.values())]
+    for rn, (_, _num, den) in g.ratio_metrics.items():
+        # 分母是 0 時比例就是 0:比例可以是 0 的,「分母是 0」與「分母大於 0」分成兩側
+        zero, step = (Decimal(0), Decimal(0)), _step(g.ir, den)
+        split = []
+        for w in wants:
+            lo, hi = w.get(den, (Decimal(0), None))
+            if rn not in w or lo > 0:
+                split.append(w)
+                continue
+            if w[rn][0] <= 0:
+                split.append({**w, den: zero, rn: zero})
+            if hi is None or hi >= step:
+                split.append({**w, den: (step, hi)})
+        wants = split
+    out = []
+    for w in wants:
+        want = g.tighten(w)
+        if want is not None and want not in out:
+            out.append(want)
+    return out
+
+
 def _combination_cases(g: Gen, cases: list) -> list[str]:
-    """每支分支的條件真假組合(不只一次改一個條件):回傳給報告看的說明。組合做不出來(指標之間
-    互相牽動,例如比例與它的分子分母)只記數量,不算覆蓋缺口。"""
+    """每支分支的條件真假組合(不只一次改一個條件)。回傳給報告看的說明;沒跑的組合放進 g.unrun
+    (覆蓋缺口)。做不出來的不算缺口,列出是哪幾個組合,分兩種寫:條件互相矛盾的,與所有不成立的
+    範圍都試過、沒有試出來的。"""
     import itertools
     notes = []
+    left = MAX_COMBINATION_TRIES
     for b in g.ir["branches"]:
         conds = b["conds"]
         k = len(conds)
@@ -659,30 +809,43 @@ def _combination_cases(g: Gen, cases: list) -> list[str]:
             assigns, how = list(itertools.product((True, False), repeat=k)), "完整組合"
         else:
             assigns, how = _pairwise(k, g.rng), "兩兩組合"
-        made = infeasible = 0
+        made, conflict, failed, untried = 0, [], [], []
         for bits in assigns:
             if all(bits):
                 continue                     # 全部成立就是基準案例,前面已經有
-            want = {}
-            for c, t in zip(conds, bits):
-                if t:
-                    want[c[0]] = g.t_iv(c)
-                else:
-                    ivs = g.f_ivs(c)
-                    if not ivs:
-                        want = None
+            name = "".join("T" if t else "F" for t in bits)
+            options = _combination_options(g, conds, bits)
+            if not options:
+                # 要負的總額或餘額才成立的:產生器不產生負數,是沒跑,不能說成互相矛盾
+                (untried if any(g.needs_negative(c, t) for c, t in zip(conds, bits)) else conflict).append(name)
+                continue
+            g.rng.shuffle(options)
+            case = None
+            for tries in (20, 200):          # 每一側先各試一點,都不成再各多試一點
+                for want in options:
+                    if left <= 0:
                         break
-                    want[c[0]] = g.rng.choice(ivs)
-            case = g.make(want, tries=200) if want is not None else None
+                    case, used = g.make_counted(want, tries)
+                    left -= used
+                    if case:
+                        break
+                if case or left <= 0:
+                    break
             if case:
-                cases.append((f"組合 B{b['id']} " + "".join("T" if t else "F" for t in bits), case))
+                cases.append((f"組合 B{b['id']} {name}", case))
                 made += 1
             else:
-                infeasible += 1
-        skipped = full - len(assigns)
-        notes.append(f"分支 {b['id']}:{k} 個條件,{how} {len(assigns)} 個(全部 {full} 個"
+                (failed if left > 0 else untried).append(name)
+        # 兩兩組合沒列到全部成立的那一組時,它由基準案例跑
+        ran = len(assigns) + (0 if (True,) * k in assigns else 1)
+        skipped = full - ran + len(untried)
+        notes.append(f"分支 {b['id']}:{k} 個條件,{how} {ran} 個(全部 {full} 個"
                      + (f",沒跑 {skipped} 個" if skipped else "") + f");產生 {made} 個案例"
-                     + (f",{infeasible} 個組合做不出來" if infeasible else ""))
+                     + (f";條件互相矛盾、做不出來 {len(conflict)} 個:{'、'.join(conflict)}" if conflict else "")
+                     + (f";所有範圍都試過、做不出來 {len(failed)} 個:{'、'.join(failed)}" if failed else ""))
+        if skipped:
+            g.unrun.append(f"分支 {b['id']} 的條件組合沒有跑完:{k} 個條件全部 {full} 個組合,"
+                           f"跑了 {full - skipped} 個,沒跑 {skipped} 個")
     return notes
 
 
@@ -693,7 +856,7 @@ def _ratio_zero_den_cases(g: Gen, cases: list, missed: list) -> None:
     for rn, (_, _num, den) in g.ratio_metrics.items():
         den_class = ir["metrics"][den][1] if len(ir["metrics"][den]) > 1 else None
         same = {k for k, v in ir["metrics"].items() if len(v) > 1 and v[1] == den_class}
-        wants = [{**{c[0]: g.t_iv(c) for c in b["conds"] if c[0] not in same | {rn}},
+        wants = [{**{k: v for k, v in (g.branch_true(b) or {}).items() if k not in same | {rn}},
                   den: (Decimal(0), Decimal(0))} for b in ir["branches"]]
         wants.append({den: (Decimal(0), Decimal(0))})
         for want in wants:
@@ -708,7 +871,9 @@ def _ratio_zero_den_cases(g: Gen, cases: list, missed: list) -> None:
 def _random_cases(g: Gen, n_free=10, n_base=3, n_var=2) -> list:
     ir, cases = g.ir, []
     for b in ir["branches"]:
-        tw = {c[0]: g.t_iv(c) for c in b["conds"]}
+        tw = g.branch_true(b)
+        if tw is None:
+            continue
         for _ in range(n_base):
             c = g.make(tw)
             if c:
@@ -749,7 +914,10 @@ def generate(ir: dict, seed: int) -> tuple[Gen, list, list[str]]:
     cases = _random_cases(g)
     missed: list[str] = []
     for b in ir["branches"]:
-        tw = {c[0]: g.t_iv(c) for c in b["conds"]}
+        tw = g.branch_true(b)
+        if tw is None:
+            missed.append(f"分支 {b['id']} 的基準案例(全部條件成立)產生不出來:同一個指標的條件互相矛盾")
+            continue
         only = _other_branches_false(g, b)
         base = g.make(tw, require=only) or g.make(tw)
         if base:
@@ -781,9 +949,9 @@ def generate(ir: dict, seed: int) -> tuple[Gen, list, list[str]]:
                     else:
                         missed.append(f"分支 {b['id']} 的 {cond[0]} 四捨五入邊界 {raw} 產生不出來")
 
-    g.notes = _combination_cases(g, cases)
     _ratio_zero_den_cases(g, cases, missed)
-    pool = [c for _, c in cases]
+    pool = [c for _, c in cases]             # 下面拿來改的底:不含組合案例(數量多,改起來慢)
+    g.notes = _combination_cases(g, cases)
 
     def pivotal(case, pert):
         return evaluate(ir, case)[0] != evaluate(ir, case, pert)[0]
@@ -1231,9 +1399,10 @@ def build_plan(ir: dict, spec_text: str) -> tuple[dict, list[str]]:
                   for b, line in zip(ir["branches"], [x for x in describe(ir) if x.startswith("分支")])]
     plan = {"schema_ddl": list(ir["ddl"]), "conditions": conditions, "cases": out,
             "generation": GENERATION_STRUCTURE, "structure": describe(ir),
-            # 條件真假組合跑了哪些(完整或兩兩組合、沒跑幾個):不是缺口,報告要看得到這個取捨
-            "combinations": list(getattr(g, "notes", []))}
-    gaps = [f"結構路徑找不到能讓結果翻轉的案例:{m}" for m in missed]
+            # 條件真假組合跑了哪些、做不出來的是哪幾個
+            "combinations": list(g.notes)}
+    gaps = [f"結構路徑找不到能讓結果翻轉的案例:{m}" for m in missed] + list(g.unrun)
+    plan["structure_gaps"] = list(gaps)      # 凍結之後讀回來,缺口不能不見(見 _shape_check_structure)
     return plan, gaps
 
 

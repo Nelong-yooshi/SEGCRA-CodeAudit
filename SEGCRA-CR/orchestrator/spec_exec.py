@@ -543,10 +543,11 @@ def _shape_check_structure(plan: dict, ddl: list) -> tuple[dict, list[str], list
     conds = [c for c in plan.get("conditions") or [] if isinstance(c, dict) and c.get("id")]
     out = {"schema_ddl": ddl, "conditions": conds, "cases": cases,
            "generation": spec_struct.GENERATION_STRUCTURE}
-    for key in ("structure", "combinations"):
+    for key in ("structure", "combinations", "structure_gaps"):
         if isinstance(plan.get(key), list):
             out[key] = [str(x) for x in plan[key]]
-    return out, gaps, dropped
+    # 產生時的覆蓋缺口(找不到能翻轉的案例、沒跑的組合):凍結之後讀回來,缺口不能不見
+    return out, gaps + out.get("structure_gaps", []), dropped
 
 
 def _shape_check(plan: dict) -> tuple[dict, list[str], list[dict]]:
@@ -1061,7 +1062,9 @@ async def _structure_plan(cfg: Config, spec_code: str, spec_text: str,
     if problems:
         return spec_struct.StructResult(reason="結構不能用:" + ";".join(problems[:5]))
     try:
-        plan, gaps = spec_struct.build_plan(spec_struct.norm_ir(ir), spec_text)
+        # 產生器是同步的計算,大規格要好幾秒:放背景執行緒,外層的時間上限才插得進來
+        plan, gaps = await run_in_thread(spec_struct.build_plan, spec_struct.norm_ir(ir), spec_text,
+                                         name="spec-struct-build")
     except Exception as e:      # noqa: BLE001 — 產生器自己出錯:不讓整段執行驗證中斷
         return spec_struct.StructResult(reason=f"照結構產生測資時出錯({type(e).__name__})")
     cols_by_table = _ddl_columns(plan["schema_ddl"])
