@@ -58,6 +58,7 @@ from . import spec_index, table_defs, upstream_tables
 from .dbt_context import PROJECT_FILE_REMOVED, PROJECT_YAML_INVALID, check_yaml_files_isolated
 from .dbt_project import YAML_MODELS_NOT_LIST, YAML_SYNTAX
 from .spec_exec import SpecLookup, find_spec, run_spec_exec
+from .spec_struct import GENERATION_STRUCTURE
 from .tool_hub import REFUSED_OTHER_MR, REFUSED_OTHER_REF, ToolHub
 from toolbox.sqltools import LINT_INCOMPLETE_CODE, LINT_MAX_CHARS, LINT_TIMEOUT_SECONDS
 from toolbox.sqltools import run_rules, run_rules_on_template
@@ -476,6 +477,58 @@ def _pending_section(report: dict) -> str:
     lines += [f"- {_place(fd)}" for fd in pending[_PENDING_LISTED:]]
     return (f"\n\n**另有 {len(pending)} 項待驗證**(仲裁沒有結論,或某一環節未完成;"
             f"不是確定的缺陷、未計入分數,需人工確認):\n" + "\n".join(lines))
+
+
+_EXEC_LISTED = 20
+
+
+def _one_line(text, limit: int = 300) -> str:
+    """放進總結的一行字:空白併成一個、拿掉會改變 Markdown 排版的反引號與角括號(原因可能是
+    模型寫的),過長截斷。"""
+    text = re.sub(r"[`<>]", "", " ".join(str(text).split()))
+    return text if len(text) <= limit else text[:limit] + "…"
+
+
+def _exec_counts(tally: dict) -> list[str]:
+    """執行驗證的筆數,一行一件事。數字照 spec_exec._tally,不另外算。"""
+    n = {k: v for k, v in tally.items() if isinstance(v, int)}
+    lines = [f"- 測資共 {n['planned']} 筆:跑了 {n['ran']} 筆,通過 {n['ok']} 筆,"
+             f"結果跟預期不同 {n['mismatched']} 筆,沒跑到 {n['not_run']} 筆"]
+    if n["rejected"]:
+        lines.append(f"- 另有 {n['rejected']} 筆測資沒有通過檢查,沒有執行")
+    if n["mismatched"]:
+        sql = list(tally.get("sql_fault") or [])
+        if sql:
+            ids = "、".join(sql[:_EXEC_LISTED]) + ("…" if len(sql) > _EXEC_LISTED else "")
+            what = ("LLM 判斷是 SQL 錯的(上游由測資代替,這個判斷不採用)" if tally.get("stand_ins")
+                    else "LLM 判斷是 SQL 錯的")
+            lines.append(f"- 不同的那些裡,{what} {len(sql)} 筆:{ids}")
+        else:
+            lines.append("- 不同的那些裡,LLM 判斷是 SQL 錯的 0 筆")
+        lines.append(f"- LLM 判斷是測資錯的 {n['testdata_fault']} 筆,判斷沒有結論的 {n['inconclusive']} 筆,"
+                     f"沒判斷到的 {n['not_judged']} 筆(待人工確認)"
+                     + (f"——其中超過判斷次數上限 {n['over_limit']} 筆、時間到了 {n['no_time']} 筆"
+                        if n["over_limit"] or n["no_time"] else ""))
+        if n["empty_read"]:
+            lines.append(f"- 規則讀的表在案例裡沒有資料、沒有送去判斷的 {n['empty_read']} 筆")
+    return lines
+
+
+def _spec_exec_section(report: dict) -> str:
+    """總結裡寫執行驗證用哪一種做法生測資、跑了幾筆。看 MR 的人拿不到伺服器上的報告檔:
+    只寫在報告裡,他們看不到這次有沒有改用原本的做法、有多少沒驗到。"""
+    info = report.get("_spec_exec") or report.get("_spec_exec_partial") or {}
+    lines = []
+    if info.get("generation") == GENERATION_STRUCTURE:
+        lines.append("- 測資:模型把規格整理成條件格式,資料與預期結果由程式產生")
+    elif info.get("structure_skipped"):
+        lines.append("- 測資:**沒有用程式產生,改用原本的做法(模型逐筆寫測資)**。原因:"
+                     + _one_line(info["structure_skipped"]))
+    if isinstance(info.get("tally"), dict):
+        lines += _exec_counts(info["tally"])
+    if not lines:
+        return ""
+    return "\n\n**執行驗證**:\n" + "\n".join(lines)
 
 
 # 回寫的步驟(寫進 report["_writeback"] 的鍵 → 報告與 log 上的名稱)與失敗的種類
@@ -2743,6 +2796,9 @@ async def review_mr(cfg: Config, mr_id: str, profile_name: str | None = None,
             # 沒有結果也要留下各階段花了多少秒:時間上限要照這些數字訂,
             # 而「逾時那次」正是最需要知道時間花在哪裡的一次。
             report["_spec_exec_stage_seconds"] = progress.get("seconds", {})
+            # 整段沒有結果(逾時、出錯):模型自己輸出的同名欄位不算數;已經知道的生成方式照樣留著
+            report.pop("_spec_exec", None)
+            report["_spec_exec_partial"] = dict(progress.get("audit") or {})
         clock.lap("spec_exec")
         # 收尾(finish)與總時間要等回寫完才記得到,由 clock.finish() 補進同一個 dict。
         # 模型自己輸出的同名欄位在這裡被蓋掉
@@ -2886,6 +2942,7 @@ async def review_mr(cfg: Config, mr_id: str, profile_name: str | None = None,
             _record_writeback(writeback, mr_id, "summary", await hub.call("gitlab__post_summary", {
                 "mr_id": mr_id,
                 "body": f"**決策:{decision_text}**\n\n{report.get('summary', '')}"
+                        + _spec_exec_section(report)
                         + _pending_section(report)
                         + _unposted_section(unposted)
                         + _writeback_section(writeback, label, report.get("_resolve_unfinished")),

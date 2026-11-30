@@ -24,6 +24,7 @@ MR 的 SQL 不只要「看起來對」,還要「跑起來對」。流程:
 全程記錄進 report["_spec_exec"] 供稽核。
 """
 import asyncio
+import contextvars
 import json
 import os
 import re
@@ -34,7 +35,8 @@ from decimal import Decimal
 
 from toolbox.gitlab import UNAVAILABLE_TEXT, fetch_file
 from .agent import (CALL_INCOMPLETE_TEXT, CALL_INPUT_KINDS, CALL_OUTPUT_TRUNCATED, CALL_OUTPUT_UNKNOWN,
-                    LlmNoTimeLeft, call_incomplete, extract_json, is_timeout, run_agent,
+                    LlmNoTimeLeft, call_incomplete, extract_json, is_timeout, llm_deadline,
+                    run_agent,
                     strict_json_object)
 from .config import Config, PKG_ROOT, check_config_file, env_int, env_text
 from .error_text import error_label
@@ -1077,6 +1079,17 @@ async def _structure_plan(cfg: Config, spec_code: str, spec_text: str,
     return spec_struct.StructResult(plan=plan, gaps=gaps)
 
 
+# run_spec_exec 放進來的 dict:測資生成中途被時間上限中止時,計畫還沒有回來,改用原本做法的原因
+# 要從這裡看得到。放 ContextVar 而不是加參數:測試與 eval 常把 generate_cases 換成替身
+_GEN_NOTE: contextvars.ContextVar = contextvars.ContextVar("spec_exec_gen_note", default=None)
+
+
+def _note_skipped(reason: str) -> None:
+    note = _GEN_NOTE.get()
+    if note is not None:
+        note["structure_skipped"] = reason
+
+
 async def generate_cases(cfg: Config, spec_code: str, spec_text: str,
                          profile_name: str | None = None,
                          max_attempts: int = 3,
@@ -1106,6 +1119,7 @@ async def generate_cases(cfg: Config, spec_code: str, spec_text: str,
                      "call_failed": False, "input_incomplete": st.input_incomplete,
                      "structure_skipped": st.reason}, [f"測資生成失敗({st.reason})"], [])
         skipped = st.reason
+        _note_skipped(skipped)
     plan, gaps, dropped = await _generate_cases_model(cfg, spec_code, spec_text, profile_name,
                                                       max_attempts, seed_plan)
     if skipped:
@@ -1163,6 +1177,7 @@ async def _generate_cases_model(cfg: Config, spec_code: str, spec_text: str,
     filling = False          # 這一輪送出去的是「只補缺的」還是整份重來
     fill_batch = _FILL_BATCH # 補缺的批量;一旦被截斷就減半(見下方 length 分支)
     filled_total = 0         # 靠補生成多拿到幾個案例(寫進失敗原因,供判讀)
+    out_of_time = False      # 剩的時間不夠、沒有再送:手上的計畫只是生到一半的
     best: tuple[dict, list[str], list[dict]] | None = None
     best_repaired = False
     max_conds = 0
@@ -1192,6 +1207,7 @@ async def _generate_cases_model(cfg: Config, spec_code: str, spec_text: str,
             llm_error = error_label(e)
             timed_out = timed_out or is_timeout(e)
             if isinstance(e, LlmNoTimeLeft):
+                out_of_time = True
                 break        # 剩的時間不夠:不再重試(再送也一樣不送)
             continue
         answered += 1       # 模型有回應(不論內容能不能用)
@@ -1308,6 +1324,9 @@ async def _generate_cases_model(cfg: Config, spec_code: str, spec_text: str,
                 f"請重新輸出**完整覆蓋每個條件 true/false 兩向**的 JSON。\n\n"
                 f"規則 {spec_code} 規格:\n{spec_text}")
     if best is not None:
+        if out_of_time:
+            # 生到一半時間到了:手上的案例照樣執行,但這一環節沒跑完(見 run_spec_exec)
+            best = ({**best[0], "timed_out": True}, best[1], best[2])
         if best_repaired:
             # 這份計畫是靠修補救回來的,它的 coverage_gaps **不能當成真的覆蓋缺口**:
             # 被 repair 吃掉的案例不會出現在任何地方,看起來就像模型沒生。
@@ -1605,7 +1624,8 @@ def _mssql_error_number(e: Exception) -> int | None:
     return num
 
 
-def execute_cases(sql: str, plan: dict, deadline: float | None = None) -> dict:
+def execute_cases(sql: str, plan: dict, deadline: float | None = None,
+                  partial: dict | None = None) -> dict:
     """角色二:確定性執行(非 LLM)。
 
     每次呼叫在沙盒建一個專用資料庫(與其他同時進行的審查互不干擾),每個案例在
@@ -1614,6 +1634,9 @@ def execute_cases(sql: str, plan: dict, deadline: float | None = None) -> dict:
     `deadline`(`time.monotonic()` 的時間點)給定時,**過了就不再開始新的案例**,
     已經開始的那一個照跑完(單一查詢本來就有 120 秒上限,所以最多超過一個查詢的時間)。
     沒跑到的案例由 `_unrun_gaps` 列成覆蓋缺口,不會被當成「驗過了」。
+
+    `partial` 給定時,結果直接寫在這個 dict 裡:呼叫端等不到這裡回來(卡在一個查詢上)時,
+    跑完的那些還拿得到(見 _partial_result)。
 
     回傳 {case_results, mismatches, sql_error, testdata_error, sandbox_error, engine,
           timed_out}。"""
@@ -1628,6 +1651,9 @@ def execute_cases(sql: str, plan: dict, deadline: float | None = None) -> dict:
     out = {"case_results": results, "mismatches": mismatches, "sql_error": None,
            "testdata_error": None, "sandbox_error": None, "table_error": table_error,
            "engine": None, "timed_out": False}
+    if partial is not None:
+        partial.update(out, truth=truth)
+        out = partial
     if table_error:
         # 表名對不上測資時就不要連沙盒了:跑出來的結果不是在驗這份 SQL
         return out
@@ -1787,6 +1813,11 @@ def _without_comments(sql: str) -> str:
     return strip_comments(sql)
 
 
+_INCONCLUSIVE_LISTED = 20            # 「仲裁沒有結論」的說明裡最多列幾個案例(其餘寫筆數)
+NOT_JUDGED_TIME = "no_time"          # 時間到了,沒有判斷到
+NOT_JUDGED_LIMIT = "over_limit"      # 超過仲裁次數上限,沒有判斷
+
+
 def _arbiter_inconclusive(why: str, kind: str) -> dict:
     """仲裁「沒有結論」:不是 testdata、也不是 sql,而是第三種狀態。
 
@@ -1865,6 +1896,8 @@ async def _arbitrate_call(cfg: Config, profile, spec_text: str, sql: str,
     try:
         raw = await run_agent(cfg, profile, ARBITER_SYSTEM, user, hub=None,
                               use_tools=False, verbose=False, meta=meta)
+    except LlmNoTimeLeft:    # 剩的時間不夠、沒有送出:不是判過沒結論,是沒判斷到
+        return _arbiter_inconclusive("剩的時間不夠,沒有送出", NOT_JUDGED_TIME)
     except Exception as e:   # LLM 傳輸層失敗 → 沒有結論(交人工),不炸管線
         return _arbiter_inconclusive(f"仲裁 LLM 呼叫失敗:{type(e).__name__}", "call_failed")
     incomplete = call_incomplete(meta, profile)
@@ -1902,6 +1935,8 @@ async def arbitrate(cfg: Config, spec_text: str, sql: str, mismatch: dict,
     if v1.get("who_is_wrong") != "testdata":
         return v1                      # sql / 沒有結論:照原樣(都不會剔除證據)
     v2 = await _arbitrate_call(cfg, profile, spec_text, sql, mismatch, mask=True)
+    if v2.get("why_kind") == NOT_JUDGED_TIME:
+        return v2                      # 第二次沒有送出:沒有問完,不說成改判
     if v2.get("who_is_wrong") == "testdata":
         return v1                      # 遮掉 MR 文字後仍判 testdata → 採信,剔除
     return {"who_is_wrong": "sql",
@@ -1915,12 +1950,13 @@ STAGE_ARBITRATE_NAME = "執行驗證(仲裁)"
 STAGE_SANDBOX_NAME = "執行驗證(沙盒)"
 
 
-def _unfinished(path: str, stage: str, why: str, title: str | None = None) -> dict:
+def _unfinished(path: str, stage: str, why: str, title: str | None = None,
+                tail: str = "這一環節的結果不在本報告內。") -> dict:
     """這一環節沒跑完:帶 `stage`(pipeline.review_incomplete 靠它認,不比對標題),決策不放行、
     CI 那條路是「沒有結論」。形狀與 pipeline._incomplete_finding 相同;不從 pipeline import
     (pipeline 匯入 spec_exec,反向會變成循環匯入)。"""
     return {**_finding(path, "major", title or f"[{stage}] 審查未完整(逾時)",
-                       f"{why}。這一環節的結果不在本報告內。",
+                       f"{why}。{tail}",
                        "請人工確認這一環節原本要檢查的內容;其餘環節的結果仍然有效。"),
             "stage": stage}
 
@@ -2298,7 +2334,10 @@ def gaps_and_passed(plan: dict, ex: dict, base_gaps=(),
         gaps.append(f"沙盒執行超過時間上限,{unrun} 個案例未執行(逾時)")
     effective = [r for r in ex["case_results"] if not r.get("dropped")]
     unverified = _unverified(ex["case_results"])
-    return gaps, bool(effective) and not faults and not gaps and not unverified
+    # 任何一筆不同、或沒跑到,都不算通過(正常流程兩種都已經是缺口或 fault;這裡不靠它們)
+    done = all(r.get("ok", True) or r.get("dropped") for r in ex["case_results"]) \
+        and len(ex["case_results"]) >= len(plan.get("cases") or [])
+    return gaps, bool(effective) and done and not faults and not gaps and not unverified
 
 
 # 執行驗證的三個階段。失敗或逾時要看得出是哪一個(#53 review 第 7 點):整段只算一個
@@ -2309,8 +2348,8 @@ STAGE_SANDBOX = "沙盒執行"
 STAGE_ARBITRATE = "仲裁"
 
 
-def _execute(sql: str, plan: dict, deadline: float | None):
-    """呼叫 execute_cases,吃不吃 deadline 由它的簽名決定。
+def _execute(sql: str, plan: dict, deadline: float | None, partial: dict | None = None):
+    """呼叫 execute_cases,吃不吃 deadline 與 partial 由它的簽名決定。
 
     測試與 eval 的腳本常把 execute_cases 換成只有 (sql, plan) 的替身(它要連資料庫),
     多傳一個參數會直接 TypeError。看簽名而不是 try/except TypeError:後者會把替身
@@ -2318,10 +2357,65 @@ def _execute(sql: str, plan: dict, deadline: float | None):
     """
     import inspect
     try:
-        takes = "deadline" in inspect.signature(execute_cases).parameters
+        params = inspect.signature(execute_cases).parameters
     except (TypeError, ValueError):          # 看不出簽名就當作不吃
-        takes = False
-    return execute_cases(sql, plan, deadline) if takes else execute_cases(sql, plan)
+        params = {}
+    extra = {k: v for k, v in (("deadline", deadline), ("partial", partial)) if k in params}
+    return execute_cases(sql, plan, **extra)
+
+
+def _partial_result(plan: dict, partial: dict) -> dict:
+    """沙盒等到時間上限還沒回來(卡在一個查詢上):把已經跑完的案例拿出來,照逾時處理。
+
+    複製一份:那條執行緒可能還在寫(它自己會停,見 execute_cases 的 deadline)。"""
+    results = [dict(r) for r in list(partial.get("case_results") or [])]
+    ex = {"sql_error": None, "testdata_error": None, "sandbox_error": None, "table_error": None,
+          "engine": partial.get("engine"), "case_results": results,
+          "mismatches": [dict(m) for m in list(partial.get("mismatches") or [])],
+          "timed_out": True}
+    _apply_label_checks(plan, results, dict(partial.get("truth") or {}))
+    return ex
+
+
+# 執行驗證整段的上限由外層管(pipeline 的 SPEC_EXEC_TIMEOUT_SECONDS,一到就整段中止、結果全丟)。
+# 每一段都要比它早停,已經有的結果才交得出去。各段停在「離外層的截止還有多少秒」,整段的上限
+# 被縮短時(整份審查的截止時間快到)照比例縮
+GENERATE_STOP_BEFORE = (300, 0.25)    # 測資生成:之後不再送模型請求,手上有的測資還來得及跑
+SANDBOX_STOP_BEFORE = (180, 0.15)     # 沙盒:之後不再開始新的案例
+SANDBOX_HARD_BEFORE = (120, 0.10)     # 沙盒:手上那個查詢還沒回來也不等了
+RESULT_BEFORE = (30, 0.05)            # 仲裁停在這裡,剩下的時間整理結果
+
+# 仲裁最多問幾個案例(每個案例 1~2 次模型呼叫)。一個寫錯的地方會讓很多案例一起不符,
+# 全部問完會超過時間;超過的直接記成待人工確認
+MAX_ARBITRATIONS = 20
+
+
+def _stop_at(deadline: float | None, start: float, before: tuple) -> float | None:
+    if deadline is None:
+        return None
+    seconds, share = before
+    return deadline - min(seconds, max(0.0, deadline - start) * share)
+
+
+def _left(stop: float | None) -> float | None:
+    return None if stop is None else max(0.0, stop - time.monotonic())
+
+
+def _tally(plan: dict, results: list[dict], *, dropped=(), sql=(), testdata: int = 0,
+           empty_read: int = 0, inconclusive: int = 0, over_limit: int = 0, no_time: int = 0,
+           stand_ins: bool = False) -> dict:
+    """這次執行驗證的筆數(MR 總結照這份寫):測資共幾筆、跑了幾筆、通過與不同各幾筆,
+    不同的那些 LLM 判斷成什麼。沒判斷到的用減的,任何一筆不同都不會從數字裡消失。"""
+    planned, ran = len(plan.get("cases") or []), len(results)
+    bad = sum(1 for r in results if not r.get("ok"))
+    sql = [str(x) for x in sql]
+    judged = len(sql) + testdata + empty_read + inconclusive
+    return {"planned": planned, "ran": ran, "ok": ran - bad, "mismatched": bad,
+            "not_run": max(0, planned - ran), "sql_fault": sql, "testdata_fault": testdata,
+            "empty_read": empty_read, "inconclusive": inconclusive,
+            "not_judged": max(0, bad - judged), "over_limit": over_limit, "no_time": no_time,
+            "rejected": sum(1 for d in dropped if d.get("by") == "shape-check"),
+            "stand_ins": stand_ins}
 
 
 # 執行驗證沒跑到、沒驗到的部分記成「待驗證」:帶這個 stage(pipeline.review_incomplete 認的是 stage 欄位),
@@ -2723,13 +2817,25 @@ async def run_spec_exec(cfg: Config, hub, mr: dict,
         # 階段」就剛好在最需要它的那一刻消失。正常跑完時才在最後清。
         stage_seconds[stage] = round(time.monotonic() - t0, 1)
 
+    began = time.monotonic()
+    sandbox_stop = _stop_at(deadline, began, SANDBOX_STOP_BEFORE)
+    note: dict = {}
+    _note_token = _GEN_NOTE.set(note)
     _t = _enter(STAGE_GENERATE)
     try:
-        plan, coverage_gaps, malformed = await generate_cases(cfg, spec_code, spec_text)
+        with llm_deadline(_left(_stop_at(deadline, began, GENERATE_STOP_BEFORE))):
+            plan, coverage_gaps, malformed = await asyncio.wait_for(
+                generate_cases(cfg, spec_code, spec_text), timeout=_left(sandbox_stop))
+    except asyncio.TimeoutError:
+        plan = {"schema_ddl": [], "conditions": [], "cases": [], "timed_out": True,
+                "call_failed": False, **note}
+        coverage_gaps, malformed = ["測資生成超過時間上限,還沒有測資可以執行(逾時)"], []
     finally:
+        _GEN_NOTE.reset(_note_token)
         _leave(STAGE_GENERATE, _t)
     # 生成方式與結構(結構路徑時)原樣附進結果:報告看得到這次用的結構,不符時才判讀得了
     struct_info = spec_struct.plan_audit(plan)
+    prog["audit"] = {k: struct_info[k] for k in ("generation", "structure_skipped") if k in struct_info}
     if stand_ins:
         plan = _with_spec_ddl(plan, spec_text)
     dropped_cases += [{"case_id": (d.get("case") or {}).get("case_id", "?"),
@@ -2755,6 +2861,7 @@ async def run_spec_exec(cfg: Config, hub, mr: dict,
         return {**struct_info, "passed": False, "spec_code": spec_code,
                 "conditions": plan["conditions"], "coverage_gaps": coverage_gaps,
                 "case_results": [], "dropped_cases": dropped_cases,
+                "tally": _tally(plan, [], dropped=dropped_cases),
                 "stage_seconds": stage_seconds, "findings": findings}
     if not plan["cases"]:
         findings.append(_finding(path, "major", "執行驗證無法完成(測資生成失敗)",
@@ -2763,16 +2870,33 @@ async def run_spec_exec(cfg: Config, hub, mr: dict,
         return {**struct_info, "passed": False, "spec_code": spec_code,
                 "conditions": plan["conditions"], "coverage_gaps": coverage_gaps,
                 "case_results": [], "dropped_cases": dropped_cases,
+                "tally": _tally(plan, [], dropped=dropped_cases),
                 "stage_seconds": stage_seconds, "findings": findings}
+    if plan.get("timed_out"):
+        findings.append(_unfinished(
+            path, STAGE_GENERATE_NAME,
+            f"測資生成的時間到了,只生出 {len(plan['cases'])} 筆、覆蓋不完整",
+            tail="已經生出的測資照樣執行,結果在本報告內;還沒生出的部分沒有驗到。"))
 
     # 角色二:確定性執行
     _t = _enter(STAGE_SANDBOX)
+    partial: dict = {}
     try:
         # 同步的 pymssql 呼叫丟到背景執行緒,外層的時間上限才插得進來(見 isolation.run_in_thread);
-        # deadline 讓它自己也會在上限前停下來,不要留一個還在灌資料的執行緒。
-        ex = await run_in_thread(_execute, sql, plan, deadline, name="spec-exec-sandbox")
+        # 截止時間讓它自己也會在上限前停下來,不要留一個還在灌資料的執行緒。卡在一個查詢上回不來時,
+        # 跑完的那些從 partial 拿
+        ex = await asyncio.wait_for(
+            run_in_thread(_execute, sql, plan, sandbox_stop, partial, name="spec-exec-sandbox"),
+            timeout=_left(_stop_at(deadline, began, SANDBOX_HARD_BEFORE)))
+    except asyncio.TimeoutError:
+        ex = _partial_result(plan, partial)
     finally:
         _leave(STAGE_SANDBOX, _t)
+    if ex.get("timed_out"):
+        findings.append(_unfinished(
+            path, STAGE_SANDBOX_NAME,
+            f"跑測資的時間到了:共 {len(plan['cases'])} 筆,跑了 {len(ex['case_results'])} 筆",
+            tail="已經跑完的結果在本報告內;沒跑到的沒有驗到。"))
     if ex.get("table_error"):
         # 剝不掉的三段式表名 ≠ SQL 有錯:沙盒的測資對不上這份 SQL 要讀的表,是我們
         # 驗不了,不是程式寫錯 —— 說成「SQL 無法在測資上執行」會讓人去改沒問題的 SQL。
@@ -2783,6 +2907,7 @@ async def run_spec_exec(cfg: Config, hub, mr: dict,
                 "conditions": plan["conditions"], "coverage_gaps": coverage_gaps,
                 "case_results": [], "dropped_cases": dropped_cases,
                 "table_error": ex["table_error"],
+                "tally": _tally(plan, ex["case_results"], dropped=dropped_cases),
                 "stage_seconds": stage_seconds, "findings": findings}
     if ex["sandbox_error"]:
         # 沙盒不可用 ≠ 驗證通過:照樣不得自動放行,並講清楚是環境問題而非程式問題
@@ -2793,8 +2918,10 @@ async def run_spec_exec(cfg: Config, hub, mr: dict,
                                     "啟動沙盒(scripts/sandbox.sh start)後重新觸發審查。"),
                          "stage": STAGE_SANDBOX_NAME})
         return {**struct_info, "passed": False, "spec_code": spec_code, "engine": ex["engine"],
-                "conditions": plan["conditions"], "coverage_gaps": coverage_gaps,
-                "case_results": [], "dropped_cases": dropped_cases,
+                "conditions": plan["conditions"],
+                "coverage_gaps": coverage_gaps + _unrun_gaps(plan, ex["case_results"]),
+                "case_results": ex["case_results"], "dropped_cases": dropped_cases,
+                "tally": _tally(plan, ex["case_results"], dropped=dropped_cases),
                 "stage_seconds": stage_seconds, "findings": findings}
     if ex["testdata_error"]:
         findings.append(_finding(path, "major", "執行驗證無法完成(測資無法建置)",
@@ -2804,6 +2931,7 @@ async def run_spec_exec(cfg: Config, hub, mr: dict,
                 "conditions": plan["conditions"],
                 "coverage_gaps": coverage_gaps + _unrun_gaps(plan, ex["case_results"]),
                 "case_results": ex["case_results"], "dropped_cases": dropped_cases,
+                "tally": _tally(plan, ex["case_results"], dropped=dropped_cases),
                 "stage_seconds": stage_seconds, "findings": findings}
     if ex["sql_error"]:
         findings.append(_finding(path, "major", "執行驗證:SQL 無法在測資上執行",
@@ -2813,6 +2941,7 @@ async def run_spec_exec(cfg: Config, hub, mr: dict,
                 "conditions": plan["conditions"],
                 "coverage_gaps": coverage_gaps + _unrun_gaps(plan, ex["case_results"]),
                 "case_results": ex["case_results"], "dropped_cases": dropped_cases,
+                "tally": _tally(plan, ex["case_results"], dropped=dropped_cases),
                 "stage_seconds": stage_seconds, "findings": findings}
 
     # 角色三:仲裁(只對 mismatch 逐案出動)。結果分三種:
@@ -2821,6 +2950,8 @@ async def run_spec_exec(cfg: Config, hub, mr: dict,
     #   沒有結論        → inconclusive:不剔除、不當 SQL 錯,落成帶 stage 的 finding(交人工)
     sql_faults = []
     inconclusive = []
+    judged_testdata = 0
+    empty_reads = []
     if stand_ins:
         ex["mismatches"], empty_reads = _empty_read_misses(sql, plan, ex["mismatches"])
         for mm, missing in empty_reads:
@@ -2834,11 +2965,27 @@ async def run_spec_exec(cfg: Config, hub, mr: dict,
                 if r["case_id"] == mm["case_id"]:
                     r["dropped"] = True
     _t = _enter(STAGE_ARBITRATE)
-    for mm in ex["mismatches"]:
-        verdict = await arbitrate(cfg, spec_text, sql, mm)
+    arbiter_stop = _stop_at(deadline, began, RESULT_BEFORE)
+    out_of_time = False
+    for asked, mm in enumerate(ex["mismatches"]):
+        # 三種停法都不會少寫一筆:沒判斷到的記成沒有結論(待人工確認),已經判完的照樣列出來
+        if asked >= MAX_ARBITRATIONS:
+            verdict = _arbiter_inconclusive(f"超過仲裁次數上限({MAX_ARBITRATIONS} 筆),沒有判斷",
+                                            NOT_JUDGED_LIMIT)
+        elif out_of_time or _left(arbiter_stop) == 0:
+            verdict = _arbiter_inconclusive("時間到了,沒有判斷", NOT_JUDGED_TIME)
+        else:
+            try:
+                with llm_deadline(_left(arbiter_stop)):
+                    verdict = await asyncio.wait_for(arbitrate(cfg, spec_text, sql, mm),
+                                                     timeout=_left(arbiter_stop))
+            except asyncio.TimeoutError:
+                verdict = _arbiter_inconclusive("時間到了,沒有判斷完", NOT_JUDGED_TIME)
+        out_of_time = out_of_time or verdict.get("why_kind") == NOT_JUDGED_TIME
         who = verdict.get("who_is_wrong")
         reason = verdict.get("reason", "")   # 防呆:確定結論一定帶非空 reason,這裡仍用 .get 不炸
         if who == "testdata":
+            judged_testdata += 1
             dropped_cases.append({"case_id": mm["case_id"], "by": "arbiter",
                                   "reason": reason})
             # 被剔除的案例 = 該條件該向未經驗證 → 列入覆蓋缺口(不可據以自動放行)。
@@ -2870,7 +3017,9 @@ async def run_spec_exec(cfg: Config, hub, mr: dict,
         # 「執行驗證失敗:實作與規格行為不符」分開,看的人才不會以為是 SQL 確定錯了。
         detail = ";".join(
             f"案例 {c['case_id']}(條件 {c['condition_id']} {c['direction']} 向):{c['reason']}"
-            for c in inconclusive)
+            for c in inconclusive[:_INCONCLUSIVE_LISTED])
+        if len(inconclusive) > _INCONCLUSIVE_LISTED:
+            detail += f";另外 {len(inconclusive) - _INCONCLUSIVE_LISTED} 個案例見報告的 inconclusive_cases"
         findings.append({
             "file": path, "line": 0, "severity": "major", "stage": STAGE_ARBITRATE_NAME,
             "title": "測資與 SQL 的結果不一致,仲裁沒有結論",
@@ -2920,12 +3069,20 @@ async def run_spec_exec(cfg: Config, hub, mr: dict,
                                  f"測資由模型依規格 {spec_code} 產生,涵蓋每個條件成立與不成立"
                                  f"兩種情況,以及門檻邊界值;再於沙盒實際編譯執行。"
                                  f"執行本身是確定性的,但測資與驗證出自模型,AI 可能有幻覺。"))
+    kinds = [c["why_kind"] for c in inconclusive]
+    over_limit, no_time = kinds.count(NOT_JUDGED_LIMIT), kinds.count(NOT_JUDGED_TIME)
+    tally = _tally(plan, ex["case_results"], dropped=dropped_cases,
+                   sql=[f["case_id"] for f in sql_faults], testdata=judged_testdata,
+                   empty_read=len(empty_reads),
+                   inconclusive=len(inconclusive) - over_limit - no_time,
+                   over_limit=over_limit, no_time=no_time, stand_ins=bool(stand_ins))
     prog["stage"] = None        # 跑完了,沒有「卡在哪裡」這件事
     return {**struct_info, "passed": passed, "spec_code": spec_code, "engine": ex["engine"],
             "executed_file": executed_file,
             "conditions": plan["conditions"], "coverage_gaps": coverage_gaps,
             "case_results": ex["case_results"], "dropped_cases": dropped_cases,
             "inconclusive_cases": inconclusive,   # 仲裁沒有結論的案例(待驗證,見報告)
+            "tally": tally,
             "label_unverified": _unverified(ex["case_results"]),
             "stage_seconds": stage_seconds, "findings": findings}
 
