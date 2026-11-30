@@ -8760,5 +8760,17 @@ MUTANTS.update({
      '    text = re.sub(r"[`<>]", "", " ".join(str(text).split()))', '    text = str(text)'),
 })
 
+# MR 上寫這次用哪一種做法生測資
+MUTANTS.update({
+ "做法:MR 上不寫改用原本做法的原因": (P,
+     '                     + _one_line(info["structure_skipped"]))', '                     )'),
+ "做法:退回時 MR 上不寫": (P,
+     '    elif info.get("structure_skipped"):', '    elif False:'),
+ "做法:程式產生時 MR 上不寫": (P,
+     '    if info.get("generation") == GENERATION_STRUCTURE:', '    if False:'),
+ "做法:退回時不記原因": (SE,
+     '        plan = {**plan, "structure_skipped": skipped}', '        pass'),
+})
+
 if __name__ == "__main__":
     sys.exit(main())

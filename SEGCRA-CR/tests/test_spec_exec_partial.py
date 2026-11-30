@@ -3,6 +3,7 @@
 三種停法:跑測資跑到一半時間到、LLM 判斷(仲裁)到一半時間到、LLM 判斷超過次數上限。
 全部走真正的 review_mr,只換掉模型呼叫與沙盒。"""
 import asyncio
+import copy
 import json
 import time
 
@@ -257,3 +258,100 @@ def test_模型自己輸出的執行驗證欄位不算數(review, monkeypatch):
 def test_原因只佔一行_不改變排版():
     got = pipeline._one_line("a\n# 標題\n`code` <b>" + "x" * 400)
     assert "\n" not in got and "`" not in got and "<" not in got and len(got) <= 301
+
+
+# ─────────────────── 這次用哪一種做法生測資,MR 上看得到 ───────────────────
+
+_R140 = (spec_exec.PKG_ROOT / "specs" / "R-140.md").read_text(encoding="utf-8")
+_MODEL_REPLY = json.dumps({
+    "schema_ddl": ["CREATE TABLE txn_log (account_id VARCHAR(10))"],
+    "conditions": [{"id": "C1", "desc": "x"}],
+    "cases": [{"case_id": f"m{d}", "condition_id": "C1", "direction": d, "expect_flagged": d == "true",
+               "rows": [["txn_log", "A"]], "note": "n"} for d in ("true", "false")]})
+
+
+def _agent(structure):
+    async def run(cfg, profile, system, user, hub=None, use_tools=True, verbose=True, meta=None):
+        if system == spec_exec.STRUCTURE_SYSTEM:
+            return json.dumps(structure, ensure_ascii=False)
+        return _MODEL_REPLY
+    return run
+
+
+def _bad_structure(monkeypatch):
+    return {"supported": True, "table": "沒有這張表"}, "結構不能用:"
+
+
+def _unsupported(monkeypatch):
+    return {"supported": False, "unsupported_reasons": ["要 join 客戶資料表\n算年齡"]}, "要 join 客戶資料表 算年齡"
+
+
+def _generator_error(monkeypatch):
+    def boom(*a):
+        raise ValueError("內部細節")
+    monkeypatch.setattr(spec_struct, "build_plan", boom)
+    return spec_struct.EXAMPLE_R140, "照結構產生測資時出錯(ValueError)"
+
+
+def _rows_not_fit(monkeypatch):
+    plan, gaps = spec_struct.build_plan(spec_struct.norm_ir(copy.deepcopy(spec_struct.EXAMPLE_R140)), _R140)
+    plan["cases"][0]["rows"][0] = plan["cases"][0]["rows"][0][:2]
+    monkeypatch.setattr(spec_struct, "build_plan", lambda *a: (plan, gaps))
+    return spec_struct.EXAMPLE_R140, "個案例不合資料表定義"
+
+
+@pytest.mark.parametrize("make", [_unsupported, _bad_structure, _generator_error, _rows_not_fit])
+def test_退回原本的做法時MR上寫出原因(review, monkeypatch, make):
+    structure, want = make(monkeypatch)
+    monkeypatch.setattr(spec_exec, "run_agent", _agent(structure))
+    monkeypatch.setattr(spec_exec, "call_incomplete", lambda meta, profile: None)
+    real = spec_exec.generate_cases
+
+    async def gen(cfg, code, text):
+        return await real(cfg, "R-140", _R140)
+    report, body = review(generate=gen, execute=_execute_as_expected, limit=60)
+    assert "**沒有用程式產生,改用原本的做法(模型逐筆寫測資)**。原因:" in body and want in body
+    assert "內部細節" not in body and "資料與預期結果由程式產生" not in body
+    assert "測資共 2 筆:跑了 2 筆" in body, "退回的測資照樣執行"
+    assert "structure_skipped" in report["_spec_exec"]
+
+
+def _execute_as_expected(sql, plan, deadline=None, partial=None):
+    return {"case_results": [{**_row(c), "direction": c["direction"],
+                              "expect_flagged": c["expect_flagged"],
+                              "actual_flagged": c["expect_flagged"]} for c in plan["cases"]],
+            "mismatches": [], "sql_error": None, "testdata_error": None, "sandbox_error": None,
+            "table_error": None, "engine": "stub", "timed_out": False}
+
+
+def test_程式產生測資時MR上也寫(review):
+    _, body = review(_plan(2), _fake_execute())
+    assert "測資:模型把規格整理成條件格式,資料與預期結果由程式產生" in body
+    assert "改用原本的做法" not in body
+
+
+def _drop_branch3(ir):
+    ir["branches"] = ir["branches"][:2]
+
+
+def _drop_balance(ir):
+    b = ir["branches"][0]
+    b["conds"] = [c for c in b["conds"] if c[0] != "eod_balance"]
+
+
+def _drop_rev_flag(ir):
+    for name, preds in ir["classes"].items():
+        ir["classes"][name] = [p for p in preds if p[0] != "rev_flag"]
+
+
+@pytest.mark.parametrize("example,code,drop", [
+    (spec_struct.EXAMPLE_RM1, "RETAIL_M1_EVAL", _drop_branch3),
+    (spec_struct.EXAMPLE_RM1, "RETAIL_M1_EVAL", _drop_balance),
+    (spec_struct.EXAMPLE_R140, "R-140", _drop_rev_flag)])
+def test_已知限制_結構漏掉的抓不到(example, code, drop):
+    """docs/05 與 spec_struct 檔頭寫的限制:檢查只看結構寫了的在不在原文。哪天抓得到了,文件要跟著改。"""
+    text = (spec_exec.PKG_ROOT / "specs" / f"{code}.md").read_text(encoding="utf-8")
+    ir = copy.deepcopy(example)
+    drop(ir)
+    assert ir != example, "這個測試要真的拿掉東西"
+    assert spec_struct.validate(ir, text) == []
