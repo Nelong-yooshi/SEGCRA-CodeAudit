@@ -33,7 +33,8 @@ from datetime import datetime
 from decimal import Decimal
 
 from toolbox.gitlab import UNAVAILABLE_TEXT, fetch_file
-from .agent import (LlmNoTimeLeft, extract_json, is_timeout, output_completeness, run_agent,
+from .agent import (CALL_INCOMPLETE_TEXT, CALL_INPUT_KINDS, CALL_OUTPUT_TRUNCATED, CALL_OUTPUT_UNKNOWN,
+                    LlmNoTimeLeft, call_incomplete, extract_json, is_timeout, run_agent,
                     strict_json_object)
 from .config import Config, PKG_ROOT, check_config_file, env_int, env_text
 from .error_text import error_label
@@ -583,6 +584,7 @@ def _shape_check(plan: dict) -> tuple[dict, list[str], list[dict]]:
     cases = []
     cols_by_table = _ddl_columns(ddl)
     for c in plan.get("cases", []):
+        c = _bare_row_tables(c)
         ok, why = _case_ok(c, cond_ids, branches, new_shape)
         if ok:
             # 形狀對了還要灌得進去:超長字串、超出精度的金額、認不出來的日期,
@@ -660,6 +662,26 @@ def _branches(conds: list[dict]) -> set[str]:
     out = {str(c.get("branch", "") or "") for c in conds}
     out.discard(GLOBAL_BRANCH)
     return out or {""}
+
+
+# 資料列的表名寫成 dbo.x、[dbo].[x]、[x]:沙盒的測資表都在 dbo,去掉這層就是表名
+_DBO_TABLE = re.compile(r"^(?:\[?dbo\]?\.)?\[?([A-Za-z_][A-Za-z0-9_]*)\]?$", re.I)
+
+
+def _bare_row_tables(c):
+    """資料列的表名去掉 `dbo.` 與方括號。規格的表結構寫成 `[dbo].[x]` 時,模型常照抄成 `dbo.x`;
+    以前整個案例當成表名非法丟掉、重新生成(真模型實測一輪多花 20 多分鐘)。只認 dbo,其他 schema
+    照舊不合法。"""
+    if not isinstance(c, dict) or not isinstance(c.get("rows"), list):
+        return c
+    rows = []
+    for r in c["rows"]:
+        if isinstance(r, list) and r and isinstance(r[0], str):
+            m = _DBO_TABLE.match(r[0].strip())
+            if m:
+                r = [m.group(1)] + r[1:]
+        rows.append(r)
+    return {**c, "rows": rows}
 
 
 def _rows_ok(rows) -> bool:
@@ -1123,6 +1145,7 @@ async def _generate_cases_model(cfg: Config, spec_code: str, spec_text: str,
     timed_out = False       # 有一次是時間到了(請求逾時或剩的時間不夠):失敗時記成這一環節沒跑完
     truncated = 0
     malformed = 0
+    input_incomplete = None  # 輸入沒讀完(或無法確認)的那一種:再送一樣的規格也一樣,不重試
     answered = 0            # 模型有回應的次數:有過回應就不是環境的問題
     filling = False          # 這一輪送出去的是「只補缺的」還是整份重來
     fill_batch = _FILL_BATCH # 補缺的批量;一旦被截斷就減半(見下方 length 分支)
@@ -1165,9 +1188,16 @@ async def _generate_cases_model(cfg: Config, spec_code: str, spec_text: str,
         # 它其實是被硬切的殘骸。實測 RETAIL_M1:finish_reason=length、
         # completion_tokens 剛好 8192、輸出斷在一個數字中間,但照樣解析成功,
         # 案例從應有的 46 個掉到 9 個——而那 9 個會被當成正常結果收下。
+        # 輸入沒讀完(prompt 開頭被端點截掉,或無法確認讀完):模型只照剩下的規格出條件與案例,
+        # 執行驗證照樣可能全部通過 —— 結果不收。再送一次也是同一份規格,不重試;之前已經有可用的
+        # 計畫就用它,沒有就記成這一環節沒跑完(見 run_spec_exec)。
+        incomplete = call_incomplete(meta, profile)
+        if incomplete in CALL_INPUT_KINDS:
+            input_incomplete = incomplete
+            break
         # 被截斷,或端點沒回報結束原因(無法確認完整)→ 這次結果一律不可信,重試。
         # 「無法確認」比照截斷:沒有依據說它完整就不收,不然沒回報的端點會讓殘骸被收下。
-        if output_completeness(meta, profile.max_output_tokens) != "complete":
+        if incomplete in (CALL_OUTPUT_TRUNCATED, CALL_OUTPUT_UNKNOWN):
             truncated += 1
             if filling and best is not None:
                 # **補缺的回應被截斷 → 這一批要得太多,下次少要一點。**
@@ -1293,8 +1323,11 @@ async def _generate_cases_model(cfg: Config, spec_code: str, spec_text: str,
     # 每一次都是呼叫失敗(模型一次都沒有回應):環境的問題,跟時間到了一樣記成這一環節沒跑完。
     # 有過回應(被截斷、格式錯、內容不能用)就不是:那是模型或規格的問題,重試不一定會好,照舊交人工
     call_failed = llm_error is not None and not answered
+    if input_incomplete is not None:
+        # 輸入沒讀完:不是測資或模型的問題,是這一環節沒有可信的結果(呼叫端記成帶 stage 的 finding)
+        reason = f"測資生成失敗(模型{CALL_INCOMPLETE_TEXT[input_incomplete]})"
     return ({"schema_ddl": [], "conditions": [], "cases": [], "timed_out": timed_out,
-             "call_failed": call_failed}, [reason], [])
+             "call_failed": call_failed, "input_incomplete": input_incomplete}, [reason], [])
 
 
 # ------------------------------------------------------------------ 2. 確定性執行
@@ -1745,8 +1778,8 @@ def _arbiter_inconclusive(why: str, kind: str) -> dict:
     """仲裁「沒有結論」:不是 testdata、也不是 sql,而是第三種狀態。
 
     `who_is_wrong` 給 None(不借用 sql);`inconclusive` 為旗標;`why_kind` 記是哪一種
-    不確定(truncated / unknown / not_single_object / bad_verdict / missing_reason /
-    call_failed),留在回傳結果與報告裡,不只剩說明文字。run_spec_exec 收到這種會落成
+    不確定(truncated / unknown / input_truncated / input_unknown / not_single_object /
+    bad_verdict / missing_reason / call_failed),留在回傳結果與報告裡,不只剩說明文字。run_spec_exec 收到這種會落成
     帶 stage 的 review_incomplete finding(標題跟「確定 SQL 錯」分開),決策交人工。"""
     return {"who_is_wrong": None, "inconclusive": True, "why_kind": kind,
             "reason": f"仲裁沒有結論:{why}"}
@@ -1810,8 +1843,8 @@ async def _arbitrate_call(cfg: Config, profile, spec_text: str, sql: str,
                           mismatch: dict, *, mask: bool) -> dict:
     """呼叫仲裁一次,回三態 verdict(確定 testdata/sql 或 _arbiter_inconclusive)。
 
-    只有「確定」才採信 testdata/sql,確定要同時滿足:輸出完整(output_completeness 是
-    "complete":被截斷或「沒回報結束原因」都不算)+ 整段剛好一個 JSON 物件無重複鍵
+    只有「確定」才採信 testdata/sql,確定要同時滿足:輸出完整而且輸入讀完了(call_incomplete 是
+    None:被截斷、被截掉開頭或無法確認都不算)+ 整段剛好一個 JSON 物件無重複鍵
     (strict_json_object,不走 json-repair)+ who 合法 + reason 非空。少任何一項都是
     「沒有結論」。"""
     user = _arbiter_prompt(spec_text, sql, mismatch, mask=mask)
@@ -1821,19 +1854,19 @@ async def _arbitrate_call(cfg: Config, profile, spec_text: str, sql: str,
                               use_tools=False, verbose=False, meta=meta)
     except Exception as e:   # LLM 傳輸層失敗 → 沒有結論(交人工),不炸管線
         return _arbiter_inconclusive(f"仲裁 LLM 呼叫失敗:{type(e).__name__}", "call_failed")
-    completeness = output_completeness(meta, profile.max_output_tokens)
+    incomplete = call_incomplete(meta, profile)
     d = strict_json_object(raw)
     who = d.get("who_is_wrong") if d else None
     reason = d.get("reason") if d else None
-    if (completeness == "complete" and d is not None
+    if (incomplete is None and d is not None
             and who in ("testdata", "sql")
             and isinstance(reason, str) and reason.strip()):
         return {"who_is_wrong": who, "reason": reason}   # 確定:testdata→剔除、sql→major
     # 沒有結論:分出是哪一種不確定(留在回傳結果與報告裡,不要只剩說明文字)
-    if completeness == "truncated":
-        why, kind = "輸出被長度上限切斷", "truncated"
-    elif completeness == "unknown":
-        why, kind = "端點沒有回報結束原因,無法確認輸出完整", "unknown"
+    # 輸出或輸入不完整(含無法確認):讀到殘缺的規格,判出來的「確定」也不可信
+    if incomplete is not None:
+        why = CALL_INCOMPLETE_TEXT[incomplete]
+        kind = {CALL_OUTPUT_TRUNCATED: "truncated", CALL_OUTPUT_UNKNOWN: "unknown"}.get(incomplete, incomplete)
     elif d is None:
         why, kind = "輸出不是乾淨的單一 JSON 物件(前後有雜訊/多個物件/重複鍵/無法解析)", "not_single_object"
     elif who not in ("testdata", "sql"):
@@ -2285,18 +2318,301 @@ DBT_NOT_RENDERED_TITLE = "[執行驗證] dbt model 沒有展開"
 STAND_IN_MISMATCH_TITLE = "[執行驗證] 上游由測資代替,結果不符無法判定"
 
 
+def _with_spec_ddl(plan: dict, spec_text: str) -> dict:
+    """上游由測資代替時:規格「資料表定義」有、模型沒列進 schema_ddl 的表,照規格補上。
+
+    補進規格的表(specs/tables/ 的原始表、沿 ref() 推出的上游)都是規則要讀的;模型漏列一張,
+    SQL 讀到沙盒裡沒有的表,整份執行驗證就做不了。表結構本來就以規格為準,不靠模型抄。
+    規格解析不了時照原樣(那種情況前面推結構時已經記下了)。"""
+    from .upstream_tables import UpstreamError, _spec_ddl     # 延後匯入:upstream_tables 匯入了 dbt_exec
+    try:
+        spec = _spec_ddl(spec_text)
+    except UpstreamError:
+        return plan
+    have = _ddl_tables(plan.get("schema_ddl"))
+    extra = [d for d in spec if not (set(_ddl_columns([d])) & have)]
+    if not extra:
+        return plan
+    return {**plan, "schema_ddl": list(plan.get("schema_ddl") or []) + extra}
+
+
+# ------------------------------------------------------------------ 拉鏈表(snapshot)的測資
+# 測資日期:審查時日期變數一律給 WIN_START(見 upstream_tables.TEST_DATE)
+_SNAP_FORMATS = ("%Y-%m-%d %H:%M:%S.%f", "%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S.%f",
+                 "%Y-%m-%dT%H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%dT%H:%M", "%Y-%m-%d")
+MAX_SCD_ID = 32           # dbt-sqlserver 的 dbt_scd_id 是 VARCHAR(32)
+
+
+def _snap_time(v):
+    """拉鏈表的時間欄位 → datetime;NULL 回 None;看不懂丟 ValueError。"""
+    if v is None:
+        return None
+    if not isinstance(v, str):
+        raise ValueError(repr(v))
+    s = v.strip()
+    for fmt in _SNAP_FORMATS:
+        try:
+            return datetime.strptime(s, fmt)
+        except ValueError:
+            continue
+    raise ValueError(repr(v))
+
+
+def _table_key(name) -> str:
+    return str(name).strip().split(".")[-1].strip("[]").lower()
+
+
+def _snapshot_rows(case: dict, table: str, cols: list[str]) -> list[dict]:
+    """案例裡某張拉鏈表的資料列,照欄位名稱對成 dict。"""
+    out = []
+    for r in case.get("rows") or []:
+        if isinstance(r, list) and r and _table_key(r[0]) == table:
+            out.append({c.lower(): (r[i + 1] if i + 1 < len(r) else None) for i, c in enumerate(cols)})
+    return out
+
+
+def _fill_snapshot_columns(case: dict, table: str, cols: list[str], snap: dict) -> tuple[dict, int]:
+    """拉鏈表裡由 dbt 算出來的管理欄位,由程式照 dbt 的寫法補上,不讓模型填。回傳 (案例, 改了幾格)。
+
+    dbt-sqlserver 建 snapshot 表時(sqlserver__build_snapshot_table):dbt_updated_at 與 dbt_valid_from 都是
+    strategy 的 updated_at(設了 updated_at 時是那一欄,timestamp 一定要設、check 可以設;check 沒設時是
+    snapshot_get_time(),沒有對應的欄位),dbt_scd_id 是 key 與 updated_at 的雜湊
+    (VARCHAR(32))。這幾欄是 dbt_valid_from 與 key 的函數,不是業務資料;模型常填錯(真模型實測第一次
+    就把 dbt_updated_at 填成跟 dbt_valid_from 不同),填錯就剔除只會讓案例平白少掉。
+    dbt_valid_from、dbt_valid_to 與 key 是測資本身的設計,照模型給的,由 _snapshot_case_problem 檢查。"""
+    import hashlib
+    idx = {c.lower(): i + 1 for i, c in enumerate(cols)}
+    key = (snap.get("unique_key") or "").lower()
+    upd = (snap.get("updated_at") or "").lower()
+    if "dbt_valid_from" not in idx:
+        return case, 0
+    changed = 0
+    rows = []
+    for r in case.get("rows") or []:
+        if not (isinstance(r, list) and r and _table_key(r[0]) == table and len(r) > idx["dbt_valid_from"]):
+            rows.append(r)
+            continue
+        r = list(r) + [None] * (len(cols) + 1 - len(r))
+        vf = r[idx["dbt_valid_from"]]
+        want = {"dbt_updated_at": vf}
+        if upd and upd in idx:
+            want[upd] = vf
+        if "dbt_scd_id" in idx:
+            raw = f"{r[idx[key]] if key in idx else ''}|{vf}"
+            want["dbt_scd_id"] = hashlib.md5(raw.encode("utf-8")).hexdigest()
+        for col, v in want.items():
+            if col in idx and r[idx[col]] != v:
+                r[idx[col]] = v
+                changed += 1
+        rows.append(r)
+    return {**case, "rows": rows}, changed
+
+
+def _snapshot_case_problem(rows: list[dict], snap: dict, day: datetime) -> str | None:
+    """一個案例裡一張拉鏈表的資料,不是真的 snapshot 會產生的樣子時回原因(哪個 key、違反哪一條)。"""
+    table, key = snap["table"], (snap.get("unique_key") or "").lower() or None
+    upd = (snap.get("updated_at") or "").lower() or None
+    timestamp = snap.get("strategy") == "timestamp"
+    seen_ids = set()
+    parsed = []
+    for r in rows:
+        k = r.get(key) if key else None
+        who = f"拉鏈表 {table}" + (f" 的 key {k!r}" if key else "")
+        sid = r.get("dbt_scd_id")
+        if not isinstance(sid, str) or not sid.strip():
+            return f"{who}:dbt_scd_id 是空的"
+        if len(sid) > MAX_SCD_ID:
+            return f"{who}:dbt_scd_id 超過 {MAX_SCD_ID} 個字"
+        if sid in seen_ids:
+            return f"{who}:dbt_scd_id 重複"
+        seen_ids.add(sid)
+        try:
+            vf, vt = _snap_time(r.get("dbt_valid_from")), _snap_time(r.get("dbt_valid_to"))
+            ua = _snap_time(r.get("dbt_updated_at"))
+            src = _snap_time(r.get(upd)) if (timestamp and upd) else None
+        except ValueError:
+            return f"{who}:管理欄位的時間看不懂"
+        if vf is None:
+            return f"{who}:dbt_valid_from 是空的"
+        if ua != vf:
+            return f"{who}:dbt_updated_at 跟 dbt_valid_from 不同"
+        if timestamp and upd and src != vf:
+            return f"{who}:timestamp 的 dbt_valid_from 跟 {upd} 不同"
+        if vt is not None and not vf < vt:
+            return f"{who}:dbt_valid_from 不早於 dbt_valid_to"
+        parsed.append((k, vf, vt))
+    if key:
+        by_key: dict = {}
+        for k, vf, vt in parsed:
+            by_key.setdefault(k, []).append((vf, vt))
+        for k, vs in by_key.items():
+            if sum(1 for _, vt in vs if vt is None) > 1:
+                return f"拉鏈表 {table} 的 key {k!r}:不只一列 dbt_valid_to 是 NULL"
+            vs.sort(key=lambda x: x[0])
+            for (_vf1, vt1), (vf2, _vt2) in zip(vs, vs[1:]):
+                if vt1 is None or vt1 > vf2:
+                    return f"拉鏈表 {table} 的 key {k!r}:版本的時間重疊"
+    return None
+
+
+def _effective(vf, vt, day: datetime) -> bool:
+    return vf <= day and (vt is None or vt > day)
+
+
+def _snapshot_checks(plan: dict, snaps, day: datetime) -> tuple[dict, list[dict], list[str]]:
+    """讀 snapshot 的規則,拉鏈表的測資由程式檢查(不靠模型)。回傳 (留下的計畫, 剔除的, 缺口)。
+
+    先把 dbt 算出來的管理欄位補上(_fill_snapshot_columns,補了幾格記在計畫的 `snapshot_filled`),再檢查。
+
+    真模型產生的拉鏈表常見三種問題(review 的實測要求):版本沒涵蓋測資日期(正確的 SQL 也撈不到)、
+    沒有舊版本(取版本的條件寫錯也驗不出來)、管理欄位不是 snapshot 會產生的樣子。
+      1. 讓規則命中的案例,每張拉鏈表要有一列在測資日期有效的版本(dbt_valid_from ≤ 測資日期,
+         dbt_valid_to 是 NULL 或晚於測資日期);沒有就剔除。
+      2. 整組案例裡至少一個 key 同時有測資日期有效的版本與已結束的舊版本(dbt_valid_to ≤ 測資日期);
+         沒有就列缺口「沒驗到取版本的條件」。
+      3. 同一個 key 最多一列 dbt_valid_to 是 NULL;4. 版本時間不重疊;6. dbt_updated_at 等於
+         dbt_valid_from,timestamp 的 dbt_valid_from 等於 updated_at 那一欄;7. dbt_scd_id 有值、不超過
+         32 個字、不重複:不符合就剔除,寫明哪個 key、哪一條。
+      5. unique_key 認不出來時不猜,列缺口寫明原因(1、6、7 照樣檢查,2–4 要 key 的不做)。
+    剔除的案例跟 _empty_read_misses 一樣不執行、不交給仲裁,列進覆蓋缺口。"""
+    cols_by_table = _ddl_columns(plan.get("schema_ddl") or [])
+    snaps = [s for s in snaps if isinstance(s, dict) and _table_key(s.get("table", "")) in cols_by_table]
+    if not snaps:
+        return plan, [], []
+    gaps, dropped, kept = [], [], []
+    for s in snaps:
+        if not s.get("unique_key"):
+            gaps.append(f"拉鏈表 {s['table']}:{s.get('key_reason') or 'unique_key 認不出來'},"
+                        "沒驗到取版本的條件")
+    has_old = {_table_key(s["table"]): False for s in snaps if s.get("unique_key")}
+    filled = 0
+    for case in plan.get("cases") or []:
+        problem = None
+        rows_by = {}
+        for s in snaps:
+            table = _table_key(s["table"])
+            cols = [c["name"] for c in cols_by_table[table]]
+            case, n = _fill_snapshot_columns(case, table, cols, s)
+            filled += n
+            rows = _snapshot_rows(case, table, cols)
+            rows_by[table] = (s, rows)
+            problem = _snapshot_case_problem(rows, {**s, "table": table}, day)
+            if problem:
+                break
+            if case.get("expect_flagged") and not any(
+                    _effective(_snap_time(r.get("dbt_valid_from")), _snap_time(r.get("dbt_valid_to")), day)
+                    for r in rows):
+                problem = f"拉鏈表 {table} 沒有在測資日期有效的版本"
+                break
+        if problem:
+            dropped.append({"case_id": case.get("case_id", "?"), "by": "snapshot-check",
+                            "reason": problem})
+            gaps.append(f"案例 {case.get('case_id', '?')}(條件 {case.get('condition_id')} "
+                        f"{case.get('direction')} 向)剔除:{problem},該向未驗證")
+            continue
+        kept.append(case)
+        for table, (s, rows) in rows_by.items():
+            if table not in has_old:
+                continue
+            key = s["unique_key"].lower()
+            eff = {r.get(key) for r in rows if _effective(_snap_time(r.get("dbt_valid_from")),
+                                                          _snap_time(r.get("dbt_valid_to")), day)}
+            old = {r.get(key) for r in rows
+                   if _snap_time(r.get("dbt_valid_to")) is not None and _snap_time(r.get("dbt_valid_to")) <= day}
+            if eff & old:
+                has_old[table] = True
+    for table, ok in has_old.items():
+        if not ok:
+            gaps.append(f"拉鏈表 {table} 沒有舊版本(同一個 key 沒有在測資日期之前結束的版本),"
+                        "沒驗到取版本的條件")
+    return {**plan, "cases": kept, "snapshot_filled": filled}, dropped, gaps
+
+
+def _required_tables(sql: str, plan: dict) -> set[str]:
+    """規則要輸出一列時**一定要有資料**的測資表(小寫):最外層查詢的 FROM 與 INNER / CROSS JOIN 讀的表,
+    讀的是 CTE 或子查詢時照同樣的規則往裡找。
+
+    不算的:LEFT JOIN 右邊、RIGHT JOIN 左邊(含它前面的)、FULL JOIN 兩邊、WHERE 裡的子查詢(`NOT EXISTS`、`NOT IN` 讀的
+    排除名單本來就該是空的)、UNION 的各段(哪一段出列都可以)。解析不了時回空集合:寧可不剔除,
+    交給仲裁。"""
+    import sqlglot
+    from sqlglot import exp
+    try:
+        tree = sqlglot.parse_one(sql, dialect="tsql")
+    except Exception:                                  # noqa: BLE001
+        return set()
+    known = _ddl_tables(plan.get("schema_ddl"))
+    out: set[str] = set()
+
+    def walk(node, ctes: dict, depth: int) -> None:
+        if depth > 20 or not isinstance(node, exp.Select):
+            return                                      # UNION 等:哪一段出列都可以,不算
+        with_ = node.args.get("with_") or node.args.get("with")     # sqlglot 新版的鍵名有底線
+        if with_ is not None:
+            ctes = {**ctes, **{c.alias_or_name.lower(): c.this for c in with_.expressions}}
+        joins = node.args.get("joins") or []
+        sides = {str(j.side or "").upper() for j in joins}
+        sources = []
+        from_ = node.args.get("from_") or node.args.get("from")
+        if from_ is not None and not (sides & {"RIGHT", "FULL"}):
+            sources.append(from_.this)
+        for j in joins:
+            if str(j.side or "").upper() in ("LEFT", "FULL"):
+                continue                                # RIGHT JOIN 的右邊照樣要有資料
+            sources.append(j.this)
+        for src in sources:
+            if isinstance(src, exp.Table):
+                name = src.name.lower()
+                if not src.args.get("db") and name in ctes:
+                    walk(ctes[name], ctes, depth + 1)
+                elif name in known:
+                    out.add(name)
+            elif isinstance(src, exp.Subquery):
+                walk(src.this, ctes, depth + 1)
+
+    walk(tree, {}, 0)
+    return out
+
+
+def _empty_read_misses(sql: str, plan: dict, mismatches: list[dict]) -> tuple[list, list]:
+    """應該命中卻沒命中、而 SQL 讀的表有一張在這個案例裡沒有資料:那是測資沒放齊,不是 SQL 錯。
+
+    上游由測資代替時,模型只看得到規格與表結構,常把資料放進看起來像明細的表,規則直接讀的
+    加總表卻是空的;規則用 JOIN 接起來時什麼都查不出來,正確的 SQL 也會「沒命中」。這種案例
+    不交給仲裁(仲裁看不到上游,判斷不能採用),直接剔除、列成覆蓋缺口。
+
+    只看「應命中卻沒命中」,而且只看規則一定要有資料的表(_required_tables):`NOT EXISTS` 讀的排除
+    名單、LEFT JOIN 的右邊本來就可以是空的,那種案例沒命中是真的不符,要交給仲裁。
+    回 (留下來的 mismatches, [(mismatch, 空的表名)])。"""
+    read = _required_tables(sql, plan)
+    kept, empty = [], []
+    for mm in mismatches:
+        if mm.get("expect_flagged") and not mm.get("actual_flagged"):
+            present = {str(r[0]).strip("[]").split(".")[-1].strip("[]").lower()
+                       for r in mm.get("rows") or [] if isinstance(r, list) and r}
+            missing = sorted(read - present)
+            if missing:
+                empty.append((mm, missing))
+                continue
+        kept.append(mm)
+    return kept, empty
+
+
 async def run_spec_exec(cfg: Config, hub, mr: dict,
                         spec_code: str | None = None,
                         spec_text: str | None = None,
                         progress: dict | None = None,
                         deadline: float | None = None,
-                        stand_ins: tuple = ()) -> dict:
+                        stand_ins: tuple = (), snapshots: tuple = ()) -> dict:
     """執行驗證主流程。spec_code/spec_text 可由 pipeline 先找好傳入(避免重找)。
 
     `stand_ins`:執行的是展開後的 dbt model,ref() 指向的上游 model 由規格的測資表代替時,那些
     上游的名稱。這時案例不符不算 SQL 錯:規格的條件可能是在上游做的(上游過濾、這個 model 只
     SELECT),測資直接放進上游的表,「不應命中」的資料列會被原樣輸出;仲裁看不到上游,判 `sql`
     也一樣。記成待驗證、寫出由測資代替的上游。通過照舊。
+
+    `snapshots`:要驗的 model 直接讀的 snapshot(拉鏈表)紀錄({table, unique_key, key_reason, strategy,
+    updated_at},見 upstream_tables)。有的話拉鏈表的測資先由程式檢查(_snapshot_checks)。
 
     `progress` 給定時,逐階段寫進去({"stage": 現在在哪個階段, "seconds": {階段: 秒}}),
     **外層逾時中止時才看得出是卡在哪一個階段**(逾時是外層丟的,它看不到裡面)。
@@ -2401,14 +2717,28 @@ async def run_spec_exec(cfg: Config, hub, mr: dict,
         _leave(STAGE_GENERATE, _t)
     # 生成方式與結構(結構路徑時)原樣附進結果:報告看得到這次用的結構,不符時才判讀得了
     struct_info = spec_struct.plan_audit(plan)
+    if stand_ins:
+        plan = _with_spec_ddl(plan, spec_text)
     dropped_cases += [{"case_id": (d.get("case") or {}).get("case_id", "?"),
                        "by": "shape-check", "reason": d["reason"]} for d in malformed]
-    if not plan["cases"] and (plan.get("timed_out") or plan.get("call_failed")):
-        why = ("測資生成的模型呼叫逾時,或剩的時間不夠再送一次" if plan.get("timed_out")
-               else "測資生成的模型呼叫每一次都失敗(連不上、端點錯誤或拒絕請求),沒有任何輸出")
-        findings.append(_unfinished(path, STAGE_GENERATE_NAME, why,
-                                    None if plan.get("timed_out")
-                                    else f"[{STAGE_GENERATE_NAME}] 審查未完整(模型呼叫失敗)"))
+    if snapshots:
+        # 讀 snapshot 的規則:拉鏈表的測資由程式檢查(見 _snapshot_checks),不符合的不執行
+        plan, snap_dropped, snap_gaps = _snapshot_checks(
+            plan, snapshots, datetime.strptime(WIN_START, "%Y-%m-%d"))
+        dropped_cases += snap_dropped
+        coverage_gaps = list(coverage_gaps) + snap_gaps
+    if not plan["cases"] and (plan.get("timed_out") or plan.get("call_failed")
+                              or plan.get("input_incomplete")):
+        if plan.get("input_incomplete"):
+            why = (f"測資生成的模型{CALL_INCOMPLETE_TEXT[plan['input_incomplete']]};只照讀到的那部分"
+                   "規格出的測資,執行驗證就算全部通過也不能當成依規格驗過")
+            title = f"[{STAGE_GENERATE_NAME}] 審查未完整(輸入沒有讀完)"
+        elif plan.get("timed_out"):
+            why, title = "測資生成的模型呼叫逾時,或剩的時間不夠再送一次", None
+        else:
+            why = "測資生成的模型呼叫每一次都失敗(連不上、端點錯誤或拒絕請求),沒有任何輸出"
+            title = f"[{STAGE_GENERATE_NAME}] 審查未完整(模型呼叫失敗)"
+        findings.append(_unfinished(path, STAGE_GENERATE_NAME, why, title))
         return {**struct_info, "passed": False, "spec_code": spec_code,
                 "conditions": plan["conditions"], "coverage_gaps": coverage_gaps,
                 "case_results": [], "dropped_cases": dropped_cases,
@@ -2478,6 +2808,18 @@ async def run_spec_exec(cfg: Config, hub, mr: dict,
     #   沒有結論        → inconclusive:不剔除、不當 SQL 錯,落成帶 stage 的 finding(交人工)
     sql_faults = []
     inconclusive = []
+    if stand_ins:
+        ex["mismatches"], empty_reads = _empty_read_misses(sql, plan, ex["mismatches"])
+        for mm, missing in empty_reads:
+            names = "、".join(missing[:10])
+            reason = f"規則讀的表 {names} 在這個案例裡沒有資料(測資可能沒放齊)"
+            dropped_cases.append({"case_id": mm["case_id"], "by": "empty-read", "reason": reason})
+            coverage_gaps.append(
+                f"案例 {mm['case_id']}(條件 {mm['condition_id']} {mm['direction']} 向)剔除:"
+                f"{reason},該向未驗證")
+            for r in ex["case_results"]:
+                if r["case_id"] == mm["case_id"]:
+                    r["dropped"] = True
     _t = _enter(STAGE_ARBITRATE)
     for mm in ex["mismatches"]:
         verdict = await arbitrate(cfg, spec_text, sql, mm)

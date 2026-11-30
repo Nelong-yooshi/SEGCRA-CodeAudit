@@ -147,6 +147,7 @@ def test_第一次覆蓋不完整_補齊後就採用補齊的那版(monkeypatch)
     async def fake_run_agent(*a, **kw):
         if kw.get("meta") is not None:      # 模擬正常乾淨結束(非截斷)
             kw["meta"]["finish_reason"] = "stop"
+            kw["meta"]["input_completeness"] = "complete"   # 端點回報讀完了
         return calls.pop(0)
 
     monkeypatch.setattr(spec_exec, "run_agent", fake_run_agent)
@@ -167,6 +168,7 @@ def test_多次都沒抽到完整覆蓋時保留覆蓋最多的一版(monkeypatc
     async def fake_run_agent(*a, **kw):
         if kw.get("meta") is not None:      # 模擬正常乾淨結束(非截斷)
             kw["meta"]["finish_reason"] = "stop"
+            kw["meta"]["input_completeness"] = "complete"   # 端點回報讀完了
         return calls.pop(0)
 
     monkeypatch.setattr(spec_exec, "run_agent", fake_run_agent)
@@ -200,6 +202,7 @@ def test_LLM_呼叫失敗後仍能在下次成功時採用完整結果(monkeypat
             raise nxt
         if kw.get("meta") is not None:      # 模擬正常乾淨結束(非截斷)
             kw["meta"]["finish_reason"] = "stop"
+            kw["meta"]["input_completeness"] = "complete"   # 端點回報讀完了
         return nxt
 
     monkeypatch.setattr(spec_exec, "run_agent", fake_run_agent)
@@ -231,6 +234,7 @@ def test_挑最佳版本看覆蓋數_不被拆得少的0缺口版本騙走(monke
     async def fake_run_agent(*a, **kw):
         if kw.get("meta") is not None:      # 模擬正常乾淨結束(非截斷)
             kw["meta"]["finish_reason"] = "stop"
+            kw["meta"]["input_completeness"] = "complete"   # 端點回報讀完了
         return calls.pop(0)
 
     monkeypatch.setattr(spec_exec, "run_agent", fake_run_agent)
@@ -252,6 +256,7 @@ def test_0缺口且條件數不少於之前的最大值才提前結束(monkeypat
     async def fake_run_agent(*a, **kw):
         if kw.get("meta") is not None:      # 模擬正常乾淨結束(非截斷)
             kw["meta"]["finish_reason"] = "stop"
+            kw["meta"]["input_completeness"] = "complete"   # 端點回報讀完了
         return calls.pop(0)
 
     monkeypatch.setattr(spec_exec, "run_agent", fake_run_agent)
@@ -278,6 +283,7 @@ def test_重試的prompt帶上一次的缺口_每次都不同(monkeypatch):
         users.append(user)
         if kw.get("meta") is not None:      # 模擬正常乾淨結束(非截斷)
             kw["meta"]["finish_reason"] = "stop"
+            kw["meta"]["input_completeness"] = "complete"   # 端點回報讀完了
         return calls.pop(0)
 
     monkeypatch.setattr(spec_exec, "run_agent", fake_run_agent)
@@ -305,6 +311,7 @@ def test_重試的prompt指出條件拆得比之前少(monkeypatch):
         users.append(user)
         if kw.get("meta") is not None:      # 模擬正常乾淨結束(非截斷)
             kw["meta"]["finish_reason"] = "stop"
+            kw["meta"]["input_completeness"] = "complete"   # 端點回報讀完了
         return calls.pop(0)
 
     monkeypatch.setattr(spec_exec, "run_agent", fake_run_agent)
@@ -483,6 +490,7 @@ def _truncating_agent(sequence):
         reason, raw = seq.pop(0)
         if meta is not None:
             meta["finish_reason"] = reason
+            meta["input_completeness"] = "complete"   # 端點回報讀完了
             meta["completion_tokens"] = 256 if reason == "length" else 123
         return raw
     return fake, seq
@@ -541,6 +549,7 @@ def test_完整回應_乾淨結束時照常採用(monkeypatch):
     async def fake(*a, **kw):
         assert "meta" in kw, "generate_cases 應該要傳 meta"
         kw["meta"]["finish_reason"] = "stop"
+        kw["meta"]["input_completeness"] = "complete"   # 端點回報讀完了
         return _raw(complete)
 
     monkeypatch.setattr(spec_exec, "run_agent", fake)
@@ -582,6 +591,7 @@ def _gen(monkeypatch, outputs: list[str]):
                    use_tools=True, trace=None, meta=None):
         if meta is not None:
             meta["finish_reason"] = "stop"
+            meta["input_completeness"] = "complete"   # 端點回報讀完了
         return seq.pop(0) if len(seq) > 1 else seq[0]
 
     monkeypatch.setattr(se, "run_agent", fake)
@@ -947,6 +957,7 @@ def _gen_meta(monkeypatch, outputs, finish_reasons):
         users.append(user)
         if meta is not None:
             meta["finish_reason"] = fr.pop(0) if len(fr) > 1 else fr[0]
+            meta["input_completeness"] = "complete"   # 端點回報讀完了
         return seq.pop(0) if len(seq) > 1 else seq[0]
 
     monkeypatch.setattr(se, "run_agent", fake)
@@ -1022,6 +1033,7 @@ def _gen_meta_seed(monkeypatch, seed, outputs, finish_reasons):
         users.append(user)
         if meta is not None:
             meta["finish_reason"] = fr.pop(0) if len(fr) > 1 else fr[0]
+            meta["input_completeness"] = "complete"   # 端點回報讀完了
         return seq.pop(0) if len(seq) > 1 else seq[0]
 
     monkeypatch.setattr(se, "run_agent", fake)

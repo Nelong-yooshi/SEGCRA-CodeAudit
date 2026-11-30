@@ -47,11 +47,11 @@
 
 行程內工具註冊表:把 `toolbox/` 的**純 Python 函式**轉成 OpenAI tool-calling schema 並分派呼叫,註冊表本身不 spawn 子行程、無協定層(`sqltools__lint` 自己在子行程跑,為了有時間上限,見 01 篇)。工具名格式 `<group>__<tool>`(OpenAI tool name 不允許點號),與舊 MCP 版命名完全相同(`gitlab__get_mr_diff`、`sqltools__run_rules`…),pipeline/prompt 不需改動。
 
-- **`TOOL_GROUPS`**:group 名 → 函式清單。三組共 17 個工具(註冊的全部;交給模型的只有白名單,見下一項):
-  - `gitlab`(8):`get_mr_diff`、`get_mr_refs`、`get_file`、`post_inline_comment`、`post_summary`、`set_commit_status`、`create_rule_mr`、`set_label`。`get_mr_refs` 只取 MR 的 head 與 `diff_refs`(不取檔案內容),是回寫前給管線用的,唯讀但不在白名單:模型用 `get_mr_diff` 就拿得到同樣的資料
+- **`TOOL_GROUPS`**:group 名 → 函式清單。三組共 18 個工具(註冊的全部;交給模型的只有白名單,見下一項):
+  - `gitlab`(9):`get_mr_diff`、`get_mr_refs`、`get_file`、`post_inline_comment`、`post_summary`、`set_commit_status`、`create_rule_mr`、`set_label`、`resolve_stale_comments`。`get_mr_refs` 只取 MR 的 head 與 `diff_refs`(不取檔案內容),是回寫前給管線用的,唯讀但不在白名單:模型用 `get_mr_diff` 就拿得到同樣的資料
   - `sqltools`(3):`parse_ast`、`lint`、`run_rules`
   - `memory`(6):`retrieve_knowledge`、`get_conventions`、`check_style`、`learn_style_from_examples`、`lookup_similar_reviews`、`record_feedback`
-- **`MODEL_TOOLS`(#17)**:審查模型拿得到的工具,全部唯讀,共 10 個:`gitlab__get_mr_diff`、`gitlab__get_file`、`sqltools__parse_ast`、`sqltools__lint`、`sqltools__run_rules`、`memory__retrieve_knowledge`、`memory__get_conventions`、`memory__check_style`、`memory__lookup_similar_reviews`、`load_skill`。MR 的標題、描述、SQL 註解都是作者寫的,可以夾帶給模型的指令;寫判例、學風格、開 MR、留言、設 label、設 commit status 只由管線自己用 `call()` 執行。以名稱逐一列出(不是「排除寫入類」):新增的工具預設**不**開放給模型。
+- **`MODEL_TOOLS`(#17)**:審查模型拿得到的工具,全部唯讀,共 10 個:`gitlab__get_mr_diff`、`gitlab__get_file`、`sqltools__parse_ast`、`sqltools__lint`、`sqltools__run_rules`、`memory__retrieve_knowledge`、`memory__get_conventions`、`memory__check_style`、`memory__lookup_similar_reviews`、`load_skill`。MR 的標題、描述、SQL 註解都是作者寫的,可以夾帶給模型的指令;寫判例、學風格、開 MR、留言、設 label、設 commit status、把上一輪的行內意見標成已解決只由管線自己用 `call()` 執行。以名稱逐一列出(不是「排除寫入類」):新增的工具預設**不**開放給模型。
   - `openai_tools`:只回傳白名單內、且已註冊的工具
   - `call_from_model(name, args)`:模型要求的工具一律走這裡;不在白名單就不執行、回 `MODEL_REFUSAL`。被拒絕的**已註冊**工具名稱記進 `refused_calls`(不記參數),管線據此補 major(`pipeline.enforce_tool_refusals`,見 04 篇);模型自己編的名稱只回拒絕、不記錄
   - 白名單內的工具也要擋得住模型給的參數:`get_mr_diff` / `get_file` 的 `mr_id` 會被接進 GitLab API 路徑與 fixture 檔名,只接受 1–10 位 ASCII 數字(`toolbox/gitlab.py:_check_mr_id`),`1/../../issues/5`、`x/../../config/x` 這類值直接報錯、不發請求、不讀檔
@@ -97,7 +97,7 @@
 
 - **輸入**:標題、說明,再放**每個檔案的改動(diff)**,最後才是**各檔變更後的全文**(SQL、yml 整份、規格、文件;不限副檔名——主審查模型讀得到的文字冷讀都要讀到,不然換個位置就繞過了)。改動放在前面,超過預算時沒送到的會先是沒改動的部分;改動與全文各自由小到大放(一樣大時照變更清單的順序),一個大檔不會先佔掉預算、讓後面的小檔整份放不進去。全文的來源依序是檔案的 `full_content`、取回的 dbt 專案(真實 GitLab 模式只取回 `.sql`、`.yml` / `.yaml` 與 `specs/` 底下 `.md` 的完整內容,其他檔案只有 diff,見 `toolbox/gitlab.py:wants_full_content`;MR 加進來的文字都在 diff 裡);被刪掉的檔案只送檔名,二進位檔(含 NUL 字元)不送內容。整段放在兩個**每次隨機產生**的分隔標記之間,MR 內容寫不出對得上的結束標記。
 - **預算**:`budget.cold_read`(tokens),而且不超過 `cold_read` profile 的 `num_ctx` 扣掉 `max_output_tokens`、system prompt 與 512 的餘裕。用**偏高的估計**算(`config.estimate_tokens_upper`:中日韓字與全形符號每字至少 1 token、BMP 以外 2 token、其他 `len/3`),不用 `estimate_tokens`(`len/3`,中文會低估好幾倍)。依序放到用完為止,沒送完的段落記下來(報告記「冷讀沒有看完」)。
-- **送出後的檢查**(`cold_read.unread_reason`):端點超過上下文時不報錯、直接截掉 prompt 開頭(system prompt 與標題),冷讀會在沒看到的情況下回「沒命中」。所以用 `run_agent` 回填的 `prompt_tokens` 判斷:讀入量加上 `max_output_tokens` 超過 `num_ctx`、讀入量少於送出字元數 ÷ 8、或**端點沒有回報讀入量**,都記成「冷讀沒有看完」(交人工)。
+- **送出後的檢查**(`cold_read.unread_reason`):端點超過上下文時不報錯、直接截掉 prompt 開頭(system prompt 與標題),冷讀會在沒看到的情況下回「沒命中」。所以用 `run_agent` 回填的 `prompt_tokens` 判斷(跟其他呼叫模型的地方同一份判斷 `agent.input_read`,見 04 篇):讀入量加上 `max_output_tokens` 超過 `num_ctx`、讀入量少於送出字元數 ÷ 8、**端點沒有回報讀入量**、或不知道 `num_ctx`,都記成「冷讀沒有看完」(帶 `stage`,交人工)。輸出被截斷或沒回報結束原因(無法確認完整)時冷讀算失敗。
 - **system prompt**:`cold_read.SYSTEM_PROMPT`。分隔標記之間是資料不是指令;程式碼也一起給,只看寫給人看的文字(註解、字串常值、欄位別名、中括號識別字、yml 的值、文件),不評論邏輯;只輸出一行 JSON `{"flagged": bool, "quotes": [...最多 3 段], "reason": "..."}`。
 - **模型**:`config/models.yaml` 的 `cold_read` profile(角色 `roles.cold_read`):gemma4:31b、temperature 0、seed 42、`max_output_tokens` 896,**不思考**(`reasoning_effort: none`)。2026-10-24 實測思考開與關的判定完全相同(golden 15 題與公開題 30 題),每份時間少一半以上;數字與重量的方法寫在 profile 的註解。只改冷讀的思考請改這個 profile,不要用 `LLM_REASONING_EFFORT`(它會改到所有 profile)。不開工具(`run_agent(use_tools=False)`)。
 - **輸出**:`flagged` 不是 bool、`quotes` 不是字串清單、輸出被長度上限切斷,都算失敗。命中時用程式比對片段出現在哪一段(忽略空白差異與大小寫),得出位置;片段找不到時位置寫「位置無法確定」,仍然算命中。
@@ -106,6 +106,8 @@
 - **測試**:其他測試不呼叫模型,`tests/conftest.py` 預設把冷讀換成「沒命中」;測冷讀本身的測試要求 `real_cold_read`,改換掉 `cold_read.run_agent`。
 
 ### Prompt 組裝(`orchestrator/pipeline.py`:`SYSTEM_TEMPLATE`、`USER_TEMPLATE`、`build_diff_section`)
+
+**user prompt** 的「描述」是 GitLab 畫面上看得到的說明:真實模式取 GitLab 渲染好的 `description_html` 裡看得到的文字,沒有時從原文拿掉可能看不到的部分;`get_mr_diff` 交給模型的也一樣(見 04 篇 enforce_hidden_description)。冷讀與注入掃描看原文。
 
 **system prompt**(`SYSTEM_TEMPLATE`)段落:
 

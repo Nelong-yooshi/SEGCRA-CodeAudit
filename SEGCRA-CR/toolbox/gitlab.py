@@ -156,10 +156,33 @@ def _as_changes(changes):
     return changes
 
 
+# 一行去掉行首空白後是 `/` 接英文字母:GitLab 會把它當成快捷指令(/approve、/merge、/label …)
+_QUICK_ACTION_LINE = re.compile(r"^([ \t]*)/(?=[A-Za-z])", re.MULTILINE)
+
+
+def defuse_quick_actions(text: str) -> str:
+    """留言內文裡會被 GitLab 當成快捷指令的行,在 `/` 前面加一個反斜線。
+
+    GitLab 對 MR 留言(不論用 API 建立或改寫)會先執行快捷指令再存,用的是留言帳號
+    (GITLAB_TOKEN)的權限。總結與行內意見裡接的是模型寫的文字,MR 內容只要讓模型另起一行
+    寫 `/approve` 或 `/merge`,就會用審查帳號執行。Markdown 把 `\\/` 顯示成 `/`,看的人看到的
+    內容不變。`/*` 這種 SQL 註解(`/` 後面不是英文字母)不受影響。
+
+    **先拿掉 `\\r` 再檢查**:GitLab 比對快捷指令之前會先刪掉內文裡所有的 `\\r`
+    (`Gitlab::QuickActions::Extractor`:`content.delete!("\\r")`),刪完才找行首的 `/`。不先拿掉的話,
+    `\\n\\r/label`、`/\\rlabel` 這種寫法在這裡看不出是指令,到 GitLab 那邊刪掉 `\\r` 就是 `/label`。
+    拿掉之後送出的跟 GitLab 解析的是同一份內容;`\\r\\n` 換行變成 `\\n`,顯示不變。"""
+    return _QUICK_ACTION_LINE.sub(r"\1\\/", text.replace("\r", ""))
+
+
 def _api(method: str, path: str, **kwargs):
     import httpx
     check_gitlab_url()
     check_ssl_cert_file()
+    body = (kwargs.get("json") or {}).get("body") if isinstance(kwargs.get("json"), dict) else None
+    if method in ("POST", "PUT") and isinstance(body, str):
+        # 所有寫回 MR 的留言(總結、行內意見、一般留言、未完成通知、改寫)都經過這裡,只在這一處做
+        kwargs["json"] = {**kwargs["json"], "body": defuse_quick_actions(body)}
     r = httpx.request(
         method, f"{GITLAB_URL}/api/v4/projects/{GITLAB_PROJECT}{path}",
         headers={"PRIVATE-TOKEN": GITLAB_TOKEN}, timeout=30, **kwargs)
@@ -172,19 +195,25 @@ def _api(method: str, path: str, **kwargs):
 MAX_DIFF_PAGES = 50
 
 
-def _api_pages(path: str, params: dict | None = None) -> tuple[list, bool]:
-    """取回分頁 API 的全部資料。回傳 (資料, 是否因超過頁數上限而截斷)。
+def _api_pages(path: str, params: dict | None = None, *, max_pages: int | None = None,
+               newest: bool = False) -> tuple[list, bool]:
+    """取回分頁 API 的全部資料。回傳 (資料, 是否因超過頁數上限而沒取完)。
 
     PR #10 review 指出:`get_mr_diff()` 用的 `/merge_requests/:iid/diffs`
     沒有處理分頁,GitLab 這個 API 預設一頁 20 筆(上限 100)——第 21 個檔案
     之後不會被注入掃描、不會進規則預掃、不會被模型審查,diff 行數也不會算
     進去,MR 可能因此被誤判成小改而自動放行。
+
+    `newest=True`:清單由舊到新排(例如 MR 的討論)、而要的是最新的那些時用。超過上限時
+    取第一頁與最後 `max_pages - 1` 頁(看 `X-Total-Pages`),截掉的是中間較舊的;GitLab
+    沒回 `X-Total-Pages` 時(資料量很大時可能不給)照順序取,一樣回報沒取完。
     """
     import httpx
     check_gitlab_url()
     check_ssl_cert_file()
-    items, page = [], 1
-    while page and page <= MAX_DIFF_PAGES:
+    max_pages = MAX_DIFF_PAGES if max_pages is None else max_pages
+
+    def get(page: int):
         r = httpx.get(f"{GITLAB_URL}/api/v4/projects/{GITLAB_PROJECT}{path}",
                       headers={"PRIVATE-TOKEN": GITLAB_TOKEN}, timeout=30,
                       params={**(params or {}), "per_page": 100, "page": page})
@@ -193,10 +222,21 @@ def _api_pages(path: str, params: dict | None = None) -> tuple[list, bool]:
         if not isinstance(data, list):
             # 每一頁都要是清單:null、數字、dict 都不是(dict 會被 extend 成它的 key 字串)
             raise NotAnMR("分頁的回應不是清單")
-        items.extend(data)
         nxt = r.headers.get("X-Next-Page", "").strip()
-        page = int(nxt) if nxt else 0
-    return items, bool(page)
+        total = r.headers.get("X-Total-Pages", "").strip()
+        return data, (int(nxt) if nxt.isdigit() else 0), (int(total) if total.isdigit() else None)
+
+    items, nxt, total = get(1)
+    if newest and nxt and total is not None and total > max_pages:
+        for page in range(total - max_pages + 2, total + 1):
+            items.extend(get(page)[0])
+        return items, True
+    fetched = 1
+    while nxt and fetched < max_pages:
+        data, nxt, _ = get(nxt)
+        items.extend(data)
+        fetched += 1
+    return items, bool(nxt)
 
 
 # GitLab MR 的 diff_refs 三個欄位,名稱照 GitLab API 原樣(post_inline_comment 也用這組)
@@ -528,7 +568,9 @@ def get_mr_diff(mr_id: str = "") -> str:
     """
     mr_id = _check_mr_id(mr_id)
     if REAL_MODE:
-        mr = _as_mr(_api("GET", f"/merge_requests/{mr_id}"))
+        # render_html:GitLab 另外回 description_html(畫面上實際的樣子)。交給審查模型的說明只取
+        # 裡面看得到的文字(orchestrator.text_fields.description_for_model),不用自己判斷 Markdown
+        mr = _as_mr(_api("GET", f"/merge_requests/{mr_id}", params={"render_html": "true"}))
         changes, truncated = _api_pages(f"/merge_requests/{mr_id}/diffs")
         # GitLab 對沒填說明的 MR 回 `"description": null`(鍵在、值是 null):`.get(鍵, 預設)`
         # 拿到的是 None,後面當字串用就會出錯。標題與 sha 一樣處理
@@ -572,13 +614,17 @@ def get_mr_diff(mr_id: str = "") -> str:
                 # 會退回只用 diff。**不要塞空字串**——那會讓下游以為
                 # 「這個檔是空的」而不是「我們沒拿到」。
                 f["full_content_unavailable"] = True
+        html = mr.get("description_html")
         return json.dumps({"title": mr["title"], "description": mr.get("description", ""),
+                           **({"description_html": html} if isinstance(html, str) else {}),
                            "target_branch": mr.get("target_branch"),
                            "source_branch": mr.get("source_branch"),
                            "sha": mr.get("sha", ""), **refs, "files": files,
                            "truncated": truncated}, ensure_ascii=False)
     mr = _mock_mr(mr_id)
+    html = mr.get("description_html")
     return json.dumps({"title": mr["title"], "description": mr.get("description", ""),
+                       **({"description_html": html} if isinstance(html, str) else {}),
                        "sha": mr.get("sha", f"mock-{mr_id}"), **_diff_refs(mr),
                        "target_branch": mr.get("target_branch", "main"),
                        "source_branch": mr.get("source_branch"),
@@ -785,6 +831,153 @@ def _send_with_retry(send, attempts: int) -> str | None:
         time.sleep(RETRY_DELAY_SECONDS)
 
 
+# 行內意見裡的記號:重審時用它認出「上一輪是我們開的那些討論」,把它們標成已解決
+# (`resolve_stale_comments`)。總結只有一則(見 _SUMMARY_MARKERS),但行內意見是每次
+# N 條重貼一遍 —— 不收掉的話,同一行會疊五輪的意見,看 MR 的人分不出哪些還有效。
+# HTML 註解在 GitLab 的 markdown 上看不見。
+#
+# 記號帶這一輪審的 commit(head sha 前 12 碼):收舊意見排在這一輪的意見貼完之後(見 pipeline 的
+# 回寫順序),要分得出哪些是這一輪剛貼的、不能收。沒有 sha 的舊格式一律當成上一輪的。
+_INLINE_MARKER = "<!-- segcra:review-inline -->"
+_INLINE_MARK_RE = re.compile(r"<!-- segcra:review-inline(?: ([0-9a-f]{7,40}))? -->(?:\n|$)")
+
+
+def _inline_marker(head_sha: str) -> str:
+    sha = head_sha[:12] if isinstance(head_sha, str) and _SHA.fullmatch(head_sha or "") else ""
+    return f"<!-- segcra:review-inline {sha} -->" if sha else _INLINE_MARKER
+
+# 列討論最多翻幾頁(每頁 100 則)。超過這個量的 MR,重審洗版已經不是主要問題,
+# 而且收尾有時間上限,不該無上限追下去。
+MAX_DISCUSSION_PAGES = 5
+
+
+def _our_unresolved(d: dict, own: int, current_sha: str = "") -> str | None:
+    """這個討論是不是「上一輪我們開的、而且沒有人回過」?是就回 discussion id。
+
+    條件都要:
+      * 只有一則留言 —— **有人回覆過的是對話**,標成已解決會把人的話收起來;
+      * 那一則是審查自己開的:作者是 GITLAB_TOKEN 的帳號(`own`)、不是系統留言、記號在
+        內文**開頭**。記號是一段看不見、原始碼裡查得到的字串,誰都打得出來;標成已解決的
+        權限審查用的 token 一般都有,只看記號的話別人開的討論也收得掉。模型寫的文字只出現
+        在審查自己貼的留言裡,而且不在開頭,所以它在內文寫記號也收不到別人的討論;
+      * 還沒被標成已解決(resolvable 且未 resolved)—— 已經解決的再送一次只是多一個請求;
+      * 不是這一輪剛貼的:記號裡的 commit 跟 `current_sha` 相同的是這一輪的,不收。
+    """
+    notes = d.get("notes")
+    if not isinstance(notes, list) or len(notes) != 1:
+        return None
+    n = notes[0]
+    if not isinstance(n, dict) or n.get("system") is True:
+        return None
+    body = n.get("body")
+    mark = _INLINE_MARK_RE.match(body) if isinstance(body, str) else None
+    if mark is None:
+        return None
+    if mark.group(1) and current_sha and current_sha.startswith(mark.group(1)):
+        return None                          # 這一輪剛貼的
+    author = n.get("author")
+    uid = author.get("id") if isinstance(author, dict) else None
+    if not isinstance(uid, int) or isinstance(uid, bool) or uid != own:
+        return None
+    if not n.get("resolvable") or n.get("resolved"):
+        return None
+    return str(d.get("id") or "") or None
+
+
+def _list_failure(e: Exception) -> str:
+    """列不出討論清單的原因:HTTP 狀態碼或例外型別(例外原文可能帶主機位址,不寫)。"""
+    import httpx
+    if isinstance(e, httpx.HTTPStatusError):
+        code = e.response.status_code
+        return f"GitLab 回 {code}" + (":GITLAB_TOKEN 的權限不夠" if code == 403 else "")
+    return f"{type(e).__name__}"
+
+
+def resolve_stale_comments(mr_id: str, head_sha: str = "") -> str:
+    """把上一輪審查開的行內討論標成已解決。回
+    `{"ok": true, "resolved": N, "failed": M, "failed_kinds": {種類: 條數}, "incomplete": 原因或 null}`。
+
+    **這一步失敗不影響這次審查**:標不掉只是舊意見留在上面(看 MR 的人仍然看得到新的
+    那些),所以逐個討論各自 try,失敗不中斷回寫。但沒處理完的要分得出來,不能跟「沒有舊的」
+    一樣是 0:標不掉的條數與種類(被拒絕/不確定)、清單列不出來或沒取完的原因都回報,
+    呼叫端記進報告與總結。
+
+    討論清單由舊到新排(含已解決的舊討論、一般留言與系統留言),上一輪的永遠在最後,所以
+    從最新的取(`_api_pages(newest=True)`):超過頁數上限時截掉的是較舊的,不是要收的那些。
+    """
+    def reply(resolved=0, failed=0, kinds=None, incomplete=None):
+        return json.dumps({"ok": True, "resolved": resolved, "failed": failed,
+                           "failed_kinds": kinds or {}, "incomplete": incomplete},
+                          ensure_ascii=False)
+    if not REAL_MODE:
+        # mock 模式沒有討論可以標(結果是落檔,不是 GitLab 上的討論)
+        return reply()
+    mr_id = _check_mr_id(mr_id)
+    own = own_user_id()
+    if own is None:
+        reason = learn_own_user()            # CI 與 demo.py 那條路沒有經過 webhook 啟動時的查詢
+        own = own_user_id()
+        if own is None:
+            # 認不出哪些是自己開的,就一條都不收(收錯別人的討論比舊意見留著糟)
+            print(f"[gitlab] 查不到 GITLAB_TOKEN 的帳號({reason}),認不出上一輪自己開的討論,"
+                  "這次不收", flush=True)
+            return reply(incomplete=f"查不到 GITLAB_TOKEN 的帳號,認不出上一輪自己開的討論")
+    try:
+        got, truncated = _api_pages(f"/merge_requests/{mr_id}/discussions",
+                                    max_pages=MAX_DISCUSSION_PAGES, newest=True)
+    except Exception as e:                   # noqa: BLE001 — 列不出來就不標,原因回報
+        why = _list_failure(e)
+        print(f"[gitlab] MR !{mr_id} 列不出討論清單({why}),上一輪的意見這次沒收", flush=True)
+        return reply(incomplete=f"列不出討論清單({why})")
+    incomplete = (f"討論超過 {MAX_DISCUSSION_PAGES} 頁(每頁 100 則),只看了最新的,較舊的沒看"
+                  if truncated else None)
+    ids = [i for d in got if isinstance(d, dict) and (i := _our_unresolved(d, own, head_sha))]
+    resolved = 0
+    kinds: dict[str, int] = {}
+    codes: set[int] = set()
+    for did in ids:
+        try:
+            _api("PUT", f"/merge_requests/{mr_id}/discussions/{did}",
+                 json={"resolved": True})
+            resolved += 1
+        except Exception as e:               # noqa: BLE001 — 標不掉只是舊意見留著,種類記下來
+            kind = _failure_kind(e)
+            kinds[kind] = kinds.get(kind, 0) + 1
+            if kind == WRITE_REJECTED:
+                codes.add(e.response.status_code)
+    failed = sum(kinds.values())
+    if failed:
+        parts = []
+        if kinds.get(WRITE_REJECTED):
+            why = "、".join(str(c) for c in sorted(codes))
+            parts.append(f"被拒絕 {kinds[WRITE_REJECTED]} 條(GitLab 回 {why}"
+                         + (",GITLAB_TOKEN 的權限不夠" if 403 in codes else "") + ")")
+        if kinds.get(WRITE_UNCERTAIN):
+            parts.append(f"不確定 {kinds[WRITE_UNCERTAIN]} 條(連線中斷、逾時或 5xx)")
+        print(f"[gitlab] MR !{mr_id} 上一輪的意見有 {failed} 條沒收掉:{';'.join(parts)}",
+              flush=True)
+    if incomplete:
+        print(f"[gitlab] MR !{mr_id} {incomplete}", flush=True)
+    return reply(resolved, failed, kinds, incomplete)
+
+
+def _post_unpositioned(mr_id: str, body: str) -> str:
+    """開一個沒有位置的討論(`POST /discussions` 只給 body);GitLab 明確拒絕(4xx)才退成
+    一般留言。回傳 `{"ok": true}`,退成一般留言時多 `"plain_note": true`。
+
+    一般留言不能標成已解決,下一輪 `resolve_stale_comments` 收不掉,每輪多疊一份;沒有位置的
+    討論可以(測試 GitLab 19.1.1 上確認:`resolvable: true`,`PUT resolved` 回 200)。
+    連線中斷、逾時、5xx 時不退(GitLab 可能已經建立了討論),回 `{"ok": false, "failure": "uncertain"}`。"""
+    try:
+        _api("POST", f"/merge_requests/{mr_id}/discussions", json={"body": body})
+        return json.dumps({"ok": True}, ensure_ascii=False)
+    except Exception as e:                   # noqa: BLE001 — 種類記下來,例外訊息不往外帶
+        if not _rejected_by_gitlab(e):
+            return _write_failed(WRITE_UNCERTAIN)
+    _api("POST", f"/merge_requests/{mr_id}/notes", json={"body": body})
+    return json.dumps({"ok": True, "plain_note": True}, ensure_ascii=False)
+
+
 def post_inline_comment(mr_id: str, file: str, line: int, body: str,
                         severity: str = "info", base_sha: str = "", head_sha: str = "",
                         start_sha: str = "") -> str:
@@ -793,18 +986,18 @@ def post_inline_comment(mr_id: str, file: str, line: int, body: str,
     `base_sha`、`head_sha`、`start_sha`(MR 的 `diff_refs`)由呼叫端帶進來,一份審查只取一次
     (見 `get_mr_refs`);沒帶齊時才自己取。
 
-    行內討論被 GitLab 拒絕(4xx)時退成一般留言。連線中斷、逾時、5xx 時**不退**:GitLab 可能
-    已經建立了討論、只是回應沒送到,再貼一般留言同一條就出現兩次。這時回傳
-    `{"ok": false, "failure": "uncertain"}`,由呼叫端記下來。"""
+    沒有行號、拿不到 diff 的位置,或行內討論被 GitLab 拒絕(4xx,行號對不上 diff)時,開一個
+    沒有位置的討論(見 `_post_unpositioned`),再被拒絕才退成一般留言(回傳帶 `plain_note`,
+    下一輪收不掉,呼叫端記下來)。連線中斷、逾時、5xx 時**不退**:GitLab 可能已經建立了討論、
+    只是回應沒送到,再貼一次同一條就出現兩次。這時回傳 `{"ok": false, "failure": "uncertain"}`。"""
     if REAL_MODE:
-        text = f"**[{severity}]** {body}"
+        # 記號一律放在最前面(下一輪 resolve_stale_comments 只認開頭的記號),帶這一輪的 commit
+        tagged = f"**[{severity}]** {body}"
         if isinstance(line, bool) or not isinstance(line, int) or line <= 0:
-            # 沒有對應的行號(檔案層的 finding):直接貼一般留言,不拿第 0 行去開行內討論、
-            # 再靠 API 失敗分流;開頭不寫 `檔名:0`(看起來像第 0 行)
-            _api("POST", f"/merge_requests/{mr_id}/notes",
-                 json={"body": f"`{file}`(無對應行號)\n\n{text}"})
-            return json.dumps({"ok": True}, ensure_ascii=False)
-        note = {"body": f"`{file}:{line}`\n\n{text}"}
+            # 沒有對應的行號(檔案層的 finding):直接開沒有位置的討論,不拿第 0 行去開行內
+            # 討論、再靠 API 失敗分流;開頭不寫 `檔名:0`(看起來像第 0 行)
+            return _post_unpositioned(
+                mr_id, f"{_inline_marker(head_sha)}\n`{file}`(無對應行號)\n\n{tagged}")
         refs = _diff_refs({"diff_refs": {"base_sha": base_sha, "head_sha": head_sha,
                                          "start_sha": start_sha}})
         if not all(refs.values()):
@@ -812,10 +1005,12 @@ def post_inline_comment(mr_id: str, file: str, line: int, body: str,
                 refs = _diff_refs(_api("GET", f"/merge_requests/{mr_id}"))
             except Exception:
                 refs = {}
+        marker = _inline_marker(head_sha or (refs or {}).get("head_sha") or "")
+        text = f"{marker}\n{tagged}"
+        located = f"{marker}\n`{file}:{line}`\n\n{tagged}"
         if not refs or not all(refs.values()):
-            # 拿不到行內討論的位置:還沒送出任何東西,貼一般留言不會重複
-            _api("POST", f"/merge_requests/{mr_id}/notes", json=note)
-            return json.dumps({"ok": True}, ensure_ascii=False)
+            # 拿不到行內討論的位置:還沒送出任何東西,開沒有位置的討論不會重複
+            return _post_unpositioned(mr_id, located)
         try:
             _api("POST", f"/merge_requests/{mr_id}/discussions",
                  json={"body": text, "position": {"position_type": "text", "new_path": file,
@@ -823,21 +1018,88 @@ def post_inline_comment(mr_id: str, file: str, line: int, body: str,
         except Exception as e:
             if not _rejected_by_gitlab(e):
                 return _write_failed(WRITE_UNCERTAIN)
-            # 行號對不上 diff 時退成一般留言,不讓單一 finding 卡住整份審查
-            _api("POST", f"/merge_requests/{mr_id}/notes", json=note)
+            # 行號對不上 diff 時改開沒有位置的討論,不讓單一 finding 卡住整份審查
+            return _post_unpositioned(mr_id, located)
     else:
         _mock_output(mr_id, "inline", {"file": file, "line": line,
                                        "severity": severity, "body": body})
     return json.dumps({"ok": True}, ensure_ascii=False)
 
 
-def post_summary(mr_id: str, body: str, score: int, verdict: str) -> str:
-    """發布審查總結留言(總評 + 分數 + 結論)。
+# 總結留言裡的記號:重審時用它找回上一則、**原地改寫**,而不是再貼一則。同一個 MR 推五次
+# 就有五則總結的話,最新的結論被埋在中間,看 MR 的人得自己比時間;而且 GitLab 的通知也被
+# 洗掉。HTML 註解在 GitLab 的 markdown 上看不見。
+#
+# 審查未完成的通知用另一個記號:它會自己覆蓋自己(連續失敗不洗版),但不會蓋掉一份完整的
+# 審查報告——那份報告是看 MR 的人唯一能看到的結論。
+_SUMMARY_MARKERS = {"review": "<!-- segcra:review-summary -->",
+                    "incomplete": "<!-- segcra:review-incomplete -->"}
+
+
+def _summary_note_id(mr_id: str, marker: str) -> int | None:
+    """這個 MR 上我們自己貼的、帶著 `marker` 的那則留言的 id;沒有、或問不出來時回 None。
+
+    只認**審查自己貼的**:作者是 GITLAB_TOKEN 的帳號(`own_user_id()`)、不是系統留言、
+    記號在內文**開頭**。記號是一段看不見的文字,誰都打得出來:開發者留一則含記號的留言,
+    重審時報告就會寫進那則(之後他可以再改成任何內容,MR 上看起來卻是審查報告);模型
+    寫進 finding 的記號會用審查帳號貼成一般留言,所以作者對了還要看記號在不在開頭
+    (我們的總結開頭就是記號,finding 的留言開頭是檔名)。
+
+    查不到自己的帳號時當作沒有上一則。問不出來也當作沒有(改貼新的一則):多一則總結是
+    看得見的雜訊,總結完全沒貼上去是無聲失敗,後者嚴重得多。只看第一頁(最新的 100 則)。
+    """
+    try:
+        notes = _api("GET", f"/merge_requests/{mr_id}/notes",
+                     params={"per_page": 100, "order_by": "created_at", "sort": "desc"})
+    except Exception:                        # noqa: BLE001 — 問不出來就當作沒有
+        return None
+    candidates = [n for n in (notes if isinstance(notes, list) else [])
+                  if isinstance(n, dict) and n.get("system") is not True
+                  and isinstance(n.get("body"), str) and n["body"].startswith(marker)]
+    if not candidates:
+        return None
+    own = own_user_id()
+    if own is None:
+        # CI 與 demo.py 那條路沒有經過 webhook 啟動時的查詢,這裡才查(有候選才查,
+        # 沒有上一則時不多一個請求)
+        reason = learn_own_user()
+        own = own_user_id()
+        if own is None:
+            print(f"[gitlab] 查不到 GITLAB_TOKEN 的帳號({reason}),認不出哪一則是審查自己貼的,"
+                  "總結改貼新的一則", flush=True)
+            return None
+    for n in candidates:
+        author = n.get("author")
+        uid = author.get("id") if isinstance(author, dict) else None
+        if isinstance(uid, int) and not isinstance(uid, bool) and uid == own:
+            return n.get("id")
+    return None
+
+
+def post_summary(mr_id: str, body: str, score: int, verdict: str, kind: str = "review") -> str:
+    """發布審查總結留言(總評 + 分數 + 結論);同一個 MR 重審時改寫上一則,不再貼一則。
+
+    `kind` 決定改寫哪一則:`review` 是審查報告,`incomplete` 是審查未完成的通知
+    (見 `_SUMMARY_MARKERS`)。
 
     失敗時回 `{"ok": false, "failure": 種類}`(見 WRITE_FAILURES),**不重送**:逾時、5xx 時
-    GitLab 可能已經建立了留言、只是回應沒送到,再送同一份總結就出現兩次。"""
-    text = f"## 🤖 AI 審查報告\n\n**評分:{score}/100 — {verdict}**\n\n{body}"
+    GitLab 可能已經改寫/建立了留言、只是回應沒送到,再送一次就出現兩次。改寫被明確拒絕
+    (4xx,例如上一則被刪了)是例外:那時一定沒有改到,改貼新的一則才不會整份總結消失。"""
+    marker = _SUMMARY_MARKERS.get(kind)
+    if marker is None:
+        return json.dumps({"error": f"kind 必須是 {'/'.join(_SUMMARY_MARKERS)}"},
+                          ensure_ascii=False)
+    text = f"{marker}\n## 🤖 AI 審查報告\n\n**評分:{score}/100 — {verdict}**\n\n{body}"
     if REAL_MODE:
+        mr_id = _check_mr_id(mr_id)          # 會接進三個 API 路徑(列留言、改寫、新貼)
+        note_id = _summary_note_id(mr_id, marker)
+        if note_id is not None:
+            try:
+                _api("PUT", f"/merge_requests/{mr_id}/notes/{note_id}", json={"body": text})
+                return json.dumps({"ok": True}, ensure_ascii=False)
+            except Exception as e:           # noqa: BLE001 — 種類記下來,例外訊息不往外帶
+                if not _rejected_by_gitlab(e):
+                    return _write_failed(WRITE_UNCERTAIN)
         try:
             _api("POST", f"/merge_requests/{mr_id}/notes", json={"body": text})
         except Exception as e:               # noqa: BLE001 — 種類記下來,例外訊息不往外帶

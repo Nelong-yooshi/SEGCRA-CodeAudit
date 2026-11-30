@@ -41,7 +41,7 @@ _MISMATCH = {"case_id": "c1", "condition_id": "1", "direction": "正",
              "actual_rows": [["t", "1"]]}
 
 
-def _fake_agent(raw, *, truncated=False, finish="stop", completion=None):
+def _fake_agent(raw, *, truncated=False, finish="stop", completion=None, read=None):
     """假的 run_agent。預設乾淨結束(finish_reason=stop)。
 
     - truncated=True → finish_reason=length、completion_tokens=上限(相容舊呼叫)。
@@ -51,12 +51,16 @@ def _fake_agent(raw, *, truncated=False, finish="stop", completion=None):
         if meta is not None:
             if truncated:
                 meta["finish_reason"] = "length"
+                meta["input_completeness"] = "complete"   # 端點回報讀完了
                 meta["completion_tokens"] = profile.max_output_tokens
             else:
                 if finish:
                     meta["finish_reason"] = finish
+                    meta["input_completeness"] = "complete"   # 端點回報讀完了
                 if completion is not None:
                     meta["completion_tokens"] = completion
+            if read is not None:          # 輸入那一側:"truncated" 被截掉、"unknown" 無法確認
+                meta["input_completeness"] = read
         return raw
     return run
 
@@ -311,6 +315,7 @@ def _capture_arbiter_prompt(monkeypatch, sql, spec="核定規格第 3 條:達 1,
         captured["user"], captured["system"] = user, system
         if meta is not None:
             meta["finish_reason"] = "stop"
+            meta["input_completeness"] = "complete"   # 端點回報讀完了
         return '{"who_is_wrong": "sql", "reason": "x"}'
 
     monkeypatch.setattr(spec_exec, "run_agent", fake)
@@ -379,6 +384,7 @@ def _mask_aware_agent(plain_verdict, masked_verdict):
     async def run(cfg, profile, system, user, hub=None, meta=None, **kw):
         if meta is not None:
             meta["finish_reason"] = "stop"
+            meta["input_completeness"] = "complete"   # 端點回報讀完了
         return masked_verdict if "實際輸出的列數" in user else plain_verdict
     return run
 
@@ -419,6 +425,7 @@ def test_判SQL錯不會觸發第二次比對(monkeypatch):
         calls.append(1)
         if meta is not None:
             meta["finish_reason"] = "stop"
+            meta["input_completeness"] = "complete"   # 端點回報讀完了
         return '{"who_is_wrong": "sql", "reason": "少了排除條件"}'
 
     monkeypatch.setattr(spec_exec, "run_agent", run)
@@ -440,3 +447,65 @@ def test_原版給實際輸出的列_遮罩版只給列數():
     masked = spec_exec._arbiter_prompt("規格", "SELECT note FROM t", mm, mask=True)
     assert "實際輸出的列(前 5 列)" in plain and "核定規格補充" in plain
     assert "實際輸出的列數:1" in masked and "核定規格補充" not in masked
+
+
+# ─────────────────── 輸入沒讀完:每個呼叫端都只看 call_incomplete(#172 要修的 3) ───────────────────
+
+from orchestrator import agent  # noqa: E402
+
+
+@pytest.mark.parametrize("meta,kind", [
+    ({"finish_reason": "stop", "input_completeness": "complete"}, None),
+    ({"finish_reason": "length", "input_completeness": "truncated"}, agent.CALL_OUTPUT_TRUNCATED),
+    ({"finish_reason": "stop", "input_completeness": "truncated"}, agent.CALL_INPUT_TRUNCATED),
+    ({"finish_reason": None, "input_completeness": "truncated"}, agent.CALL_INPUT_TRUNCATED),
+    ({"finish_reason": None, "input_completeness": "complete"}, agent.CALL_OUTPUT_UNKNOWN),
+    ({"finish_reason": "stop"}, agent.CALL_INPUT_UNKNOWN),
+], ids=["完整", "輸出被切", "輸入被截", "確定的先講", "輸出無法確認", "輸入無法確認"])
+def test_一個判斷同時回答輸出與輸入(meta, kind):
+    assert agent.call_incomplete(meta, _Profile()) == kind
+
+
+@pytest.mark.parametrize("read", ["truncated", "unknown"])
+def test_仲裁輸入沒讀完時沒有結論_不剔除(monkeypatch, read):
+    """仲裁讀到殘缺的規格,判出來的「確定」也不可信:不剔除案例、交人工。"""
+    v = _arb(monkeypatch, _GOOD, read=read)
+    assert v["who_is_wrong"] is None and v["inconclusive"] is True
+    assert v["why_kind"] == f"input_{read}"
+
+
+@pytest.mark.parametrize("read", ["truncated", "unknown"])
+def test_知識起草輸入沒讀完時丟DraftIncomplete(monkeypatch, read):
+    monkeypatch.setattr("orchestrator.agent.run_agent", _fake_agent(
+        '{"is_rule": true, "text": "金額欄位一律用 DECIMAL", "conflict_key": "money"}', read=read))
+    with pytest.raises(knowledge_governance.DraftIncomplete, match="起草未完成"):
+        asyncio.run(knowledge_governance.draft_binding(_Cfg(), "以後金額都用 DECIMAL"))
+
+
+@pytest.mark.parametrize("read", ["truncated", "unknown"])
+def test_測資生成輸入沒讀完時那一環節沒跑完_不重試(monkeypatch, read):
+    calls = []
+
+    async def run(cfg, profile, system, user, hub=None, meta=None, **kw):
+        calls.append(1)
+        meta.update({"finish_reason": "stop", "input_completeness": read})
+        return '{"schema_ddl": ["CREATE TABLE t (id INT)"], "conditions": [{"id": "C1", "desc": "x"}], "cases": []}'
+    monkeypatch.setattr(spec_exec, "run_agent", run)
+    plan, gaps, _ = asyncio.run(spec_exec.generate_cases(_Cfg(), "R-1", "規格", max_attempts=3))
+    assert calls == [1], "再送一樣的規格也一樣,不重試"
+    assert plan["cases"] == [] and plan["input_incomplete"] == f"input_{read}"
+    assert "測資生成失敗" in gaps[0]
+
+
+def test_run_spec_exec_測資生成輸入沒讀完記成帶_stage_的沒跑完(monkeypatch):
+    async def gen(cfg, code, text, profile_name=None):
+        return ({"schema_ddl": [], "conditions": [], "cases": [], "timed_out": False,
+                 "call_failed": False, "input_incomplete": agent.CALL_INPUT_TRUNCATED}, ["x"], [])
+    monkeypatch.setattr(spec_exec, "generate_cases", gen)
+    mr = {"files": [{"path": "sql/rules/r1.sql", "full_content": "SELECT 1",
+                     "diff": "@@ -1 +1 @@\n+SELECT 1"}]}
+    r = asyncio.run(spec_exec.run_spec_exec(None, None, mr, "R-1", "規格"))
+    [f] = [f for f in r["findings"] if f.get("stage")]
+    assert f["stage"] == spec_exec.STAGE_GENERATE_NAME and "輸入沒有讀完" in f["title"]
+    assert r["passed"] is False
+

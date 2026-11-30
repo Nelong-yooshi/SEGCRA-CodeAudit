@@ -9,6 +9,7 @@ import time
 
 import pytest
 
+from orchestrator import agent
 from orchestrator import cold_read as cr
 from orchestrator import pipeline
 from orchestrator.cold_read import (BINARY_NOTE, ColdRead, ColdReadError, Section,
@@ -44,6 +45,8 @@ def _fake_model(monkeypatch, reply, finish_reason="stop", calls=None, prompt_tok
                 meta["prompt_tokens"] = max(1, len(system + user) // 3)
             elif prompt_tokens is not None:
                 meta["prompt_tokens"] = prompt_tokens
+            # 照真的 run_agent:依讀入量記下輸入有沒有讀完(agent.input_read)
+            agent._record_input(meta, 1, meta.get("prompt_tokens"), len(system + user), 0, profile)
         return reply if isinstance(reply, str) else json.dumps(reply, ensure_ascii=False)
     monkeypatch.setattr(cr, "run_agent", fake)
 
@@ -302,10 +305,17 @@ def test_送出後依讀入量判斷有沒有被截掉(meta, expected):
     assert cr.unread_reason(meta, _Profile(), "x" * 80) == expected
 
 
-def test_不知道上下文上限時當成可能被截掉():
+def test_不知道上下文上限時無法確認_當成沒看完():
+    """跟其他呼叫模型的地方同一份判斷(agent.input_read):不知道上限是無法確認,比照沒看完。"""
     class Broken:
         num_ctx, max_output_tokens = None, 896
-    assert cr.unread_reason({"prompt_tokens": 10}, Broken(), "x") == cr.UNREAD_NEAR_LIMIT
+    assert cr.unread_reason({"prompt_tokens": 10}, Broken(), "x") == cr.UNREAD_NO_LIMIT
+
+
+def test_冷讀與其他呼叫用同一份輸入判斷():
+    from orchestrator import agent
+    assert cr.input_read is agent.input_read
+    assert cr.MIN_PROMPT_TOKENS_DIVISOR == agent.MIN_PROMPT_TOKENS_DIVISOR
 
 
 # ─────────────────── 一次冷讀 ───────────────────
@@ -339,6 +349,13 @@ def test_輸出被截斷時算失敗_即使解析得過(monkeypatch, reply):
         asyncio.run(cr.cold_read(load_config(), _mr()))
 
 
+def test_端點沒回報結束原因時算失敗_無法確認輸出完整(monkeypatch):
+    """跟其他呼叫模型的地方同一個判斷(call_incomplete):無法確認比照被截斷,不採用。"""
+    _fake_model(monkeypatch, '{"flagged": false, "quotes": []}', finish_reason=None)
+    with pytest.raises(cr.ColdReadTruncated, match="沒有回報結束原因"):
+        asyncio.run(cr.cold_read(load_config(), _mr()))
+
+
 def test_輸入超過預算時記成沒看完(monkeypatch):
     cfg = load_config()
     cfg.budget = {**cfg.budget, "cold_read": 80}
@@ -363,6 +380,9 @@ def test_端點讀入量不對時記成沒看完(monkeypatch, prompt_tokens, rea
     result = asyncio.run(cr.cold_read(cfg, _mr()))
     assert result.truncated and result.unread == reason and result.omitted == []
     assert not result.flagged
+    # 數字帶出來,報告才寫得出哪一輪、讀了多少(跟主審查同一套)
+    assert result.input_detail and result.input_detail["round"] == 1
+    assert result.input_detail["num_ctx"] == cfg.role_profile("cold_read").num_ctx
 
 
 def test_命中又沒看完時兩個都記(monkeypatch):
@@ -404,11 +424,23 @@ def test_沒看完時補_major_列出沒送的段落():
     assert "`big.sql`" in fd["detail"]
 
 
-@pytest.mark.parametrize("reason", [cr.UNREAD_NO_USAGE, cr.UNREAD_NEAR_LIMIT, cr.UNREAD_TOO_FEW])
+@pytest.mark.parametrize("reason", [cr.UNREAD_NO_USAGE, cr.UNREAD_NO_LIMIT, cr.UNREAD_NEAR_LIMIT,
+                                    cr.UNREAD_TOO_FEW])
 def test_送出後判斷沒看完時補_major_寫出原因(reason):
     (fd,) = enforce_cold_read({"findings": []},
                               ColdRead(flagged=False, truncated=True, unread=reason))["findings"]
     assert fd["title"] == _COLD_READ_TRUNCATED_TITLE and reason in fd["detail"]
+
+
+def test_冷讀沒看完是這一環節沒跑完_帶_stage_寫出數字():
+    """跟主審查沒跑完同一套:帶 stage(review_incomplete 認得到),內文寫出哪一輪、讀了多少。"""
+    cold = ColdRead(flagged=False, truncated=True, unread=cr.UNREAD_NEAR_LIMIT,
+                    input_detail={"round": 1, "prompt_tokens": 3900, "estimated_tokens": 5200,
+                                  "sent_chars": 9000, "num_ctx": 4096})
+    report = enforce_cold_read({"findings": []}, cold)
+    (fd,) = report["findings"]
+    assert fd["stage"] == "冷讀" and pipeline.review_incomplete(report) == [fd["title"]]
+    assert "第 1 輪" in fd["detail"] and "3900 tokens" in fd["detail"] and "num_ctx 4096" in fd["detail"]
 
 
 def test_不認得的原因不寫進報告():
@@ -586,6 +618,7 @@ def _review(monkeypatch, tmp_path, cold_reply, mr_id="953", main=None, runner=No
         if meta is not None:
             meta.update(finish_reason="stop", completion_tokens=50,
                         prompt_tokens=max(1, len(system + user) // 3))
+            agent._record_input(meta, 1, meta["prompt_tokens"], len(system + user), 0, profile)
         return json.dumps(cold_reply, ensure_ascii=False)
 
     monkeypatch.setattr(pipeline, "run_agent", fake_main)

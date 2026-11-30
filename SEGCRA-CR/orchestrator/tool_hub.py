@@ -30,12 +30,13 @@ from toolbox import gitlab, memory, sqltools
 from .error_text import error_label
 from .isolation import run_in_thread
 from .security import scan_mr
+from .text_fields import description_for_model
 
 # 工具組:group 名 → 該組要暴露的函式(全名 = f"{group}__{fn.__name__}")
 TOOL_GROUPS = {
     "gitlab": [gitlab.get_mr_diff, gitlab.get_mr_refs, gitlab.get_file, gitlab.post_inline_comment,
                gitlab.post_summary, gitlab.set_commit_status, gitlab.create_rule_mr,
-               gitlab.set_label],
+               gitlab.set_label, gitlab.resolve_stale_comments],
     "sqltools": [sqltools.parse_ast, sqltools.lint, sqltools.run_rules],
     "memory": [memory.retrieve_knowledge, memory.get_conventions, memory.check_style,
                memory.learn_style_from_examples, memory.lookup_similar_reviews,
@@ -45,6 +46,7 @@ TOOL_GROUPS = {
 # 審查模型可以呼叫的工具(#17):全部唯讀。用名稱逐一列出,而不是「排除寫入類」——
 # 之後新增的工具預設**不**開放給模型,要開放必須在這裡明寫並確認它不會寫入。
 # 寫入類(post_inline_comment、post_summary、set_commit_status、create_rule_mr、set_label、
+# resolve_stale_comments、
 # learn_style_from_examples、record_feedback)只由管線自己呼叫。
 MODEL_TOOLS = frozenset({
     "gitlab__get_mr_diff", "gitlab__get_file",
@@ -338,16 +340,21 @@ class ToolHub:
 
     @staticmethod
     def _without_hidden_keys(result: str) -> str:
-        """get_mr_diff 的結果拿掉不交給模型的欄位(MODEL_HIDDEN_MR_KEYS:分支名稱)。不是 JSON 物件
+        """get_mr_diff 的結果拿掉不交給模型的欄位(MODEL_HIDDEN_MR_KEYS:分支名稱)與說明裡畫面上
+        看不到的部分(text_fields.description_for_model,跟主審查的 prompt 同一份判斷)。不是 JSON 物件
         (錯誤訊息)時照原樣。"""
         try:
             mr = json.loads(result)
         except (TypeError, ValueError):
             return result
-        if not isinstance(mr, dict) or not any(k in mr for k in MODEL_HIDDEN_MR_KEYS):
+        if not isinstance(mr, dict):
             return result
-        return json.dumps({k: v for k, v in mr.items() if k not in MODEL_HIDDEN_MR_KEYS},
-                          ensure_ascii=False)
+        view = {k: v for k, v in mr.items() if k not in MODEL_HIDDEN_MR_KEYS and k != "description_html"}
+        # 說明裡畫面上看不到的部分跟主審查的 prompt 一樣拿掉;渲染好的 HTML 本身不交給模型
+        # (屬性與註解都還在原始 HTML 裡)
+        if "description" in view or "description_html" in mr:
+            view["description"] = description_for_model(mr)[0]
+        return json.dumps(view, ensure_ascii=False)
 
     @staticmethod
     async def _invoke(full_name: str, fn, args: dict):

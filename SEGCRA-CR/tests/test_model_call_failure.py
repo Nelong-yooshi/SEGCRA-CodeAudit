@@ -199,6 +199,77 @@ def test_模型自己輸出同標題的info會被取代():
     assert f["severity"] == "major" and f["detail"] != "沒事"
 
 
+def _input_truncated(report):
+    return [f for f in report["findings"]
+            if f["title"] in (pipeline._INPUT_TRUNCATED_TITLE, pipeline._INPUT_UNKNOWN_TITLE)]
+
+
+READ = {"input_completeness": "complete"}
+
+
+def test_輸入被截斷_記成主審查沒跑完_內文寫出數字():
+    """沒讀完是「主審查沒跑完」,不是缺陷:帶 stage(review_incomplete 認得到),內文寫出哪一輪、
+    端點讀了多少、估計送了多少、num_ctx,看的人才分得出是 MR 太大還是端點設定不對。"""
+    from orchestrator import agent
+    detail = {"round": 2, "prompt_tokens": 32768, "estimated_tokens": 43135, "sent_chars": 49403,
+              "num_ctx": 32768, "reason": agent.INPUT_NEAR_LIMIT}
+    report = pipeline.enforce_truncation(
+        {"findings": []}, {"input_completeness": "truncated", "finish_reason": "stop",
+                           "input_detail": detail}, 8192)
+    [f] = _input_truncated(report)
+    assert f["title"] == pipeline._INPUT_TRUNCATED_TITLE and f["stage"] == "主審查"
+    for text in ("第 2 輪", "32768 tokens", "43135 tokens", "49403 字元", "num_ctx 32768",
+                 agent.INPUT_NEAR_LIMIT):
+        assert text in f["detail"], text
+    assert f["_source"] == pipeline.PROGRAM_SOURCE
+    assert pipeline.review_incomplete(report) == [f["title"]]
+
+
+def test_原因不認得時不回顯_也不說成沒有回報():
+    report = pipeline.enforce_truncation(
+        {"findings": []}, {"input_completeness": "truncated", "finish_reason": "stop",
+                           "input_detail": {"reason": "端點回的任意字串"}}, 8192)
+    [f] = _input_truncated(report)
+    assert "任意字串" not in f["detail"] and "沒有回報讀入量" not in f["detail"]
+
+
+def test_輸入讀完了_不補():
+    report = pipeline.enforce_truncation({"findings": []}, {**READ, "finish_reason": "stop"}, 8192)
+    assert _input_truncated(report) == []
+
+
+def test_端點沒回報讀入量_無法確認_跟被截掉一樣補():
+    """不知道有沒有讀完,不能當成讀完了(meta 沒有這個鍵 = 沒有任何一輪的判斷)。"""
+    report = pipeline.enforce_truncation({"findings": []}, {"finish_reason": "stop"}, 8192)
+    [f] = _input_truncated(report)
+    assert f["title"] == pipeline._INPUT_UNKNOWN_TITLE
+
+
+def test_輸入截斷和輸出截斷可以同時補():
+    # 兩者各自獨立:輸入被截、輸出又打到上限,兩條都要在(不是補了一條就 return)
+    report = pipeline.enforce_truncation(
+        {"findings": []}, {"input_completeness": "truncated", "finish_reason": "length",
+                           "completion_tokens": 8192}, 8192)
+    assert len(_input_truncated(report)) == 1
+    assert any(f["title"] == pipeline._TRUNCATED_TITLE for f in report["findings"])
+
+
+def test_模型失敗時不另補輸入截斷_失敗那條已交人工():
+    # 失敗會提早 return:那時的用量是前幾輪的,輸入判斷不可靠,失敗那條已足夠交人工
+    report = pipeline.enforce_truncation(
+        {"findings": []}, {"failed": "connection", "input_completeness": "truncated"}, 8192)
+    assert _input_truncated(report) == []
+    assert _failed(report) != []
+
+
+def test_輸入有沒有讀完記進_output_meta():
+    # 跟 completeness 一樣進稽核欄位,評測存檔才統計得出發生幾次;沒有判斷結果時是 unknown
+    rec = pipeline._output_meta_record({"input_completeness": "truncated", "finish_reason": "stop",
+                                        "input_detail": {"round": 2}}, 8192)
+    assert rec["input_completeness"] == "truncated" and rec["input_detail"] == {"round": 2}
+    assert pipeline._output_meta_record({"finish_reason": "stop"}, 8192)["input_completeness"] == "unknown"
+
+
 # ─────────────────── 主審查的時間上限、端點無法使用時後面不再呼叫模型 ───────────────────
 
 @pytest.fixture
@@ -606,7 +677,7 @@ def test_逾時沒被縮短時不加說明():
 
 # ─────────────── baseline 對照組也要查完整度(被切也當完整會高估完整管線)───────────────
 
-def _baseline_report(monkeypatch, tmp_path, *, truncated):
+def _baseline_report(monkeypatch, tmp_path, *, truncated, read="complete"):
     """跑一次裸模型對照組,run_agent 回一份(視情況被截斷的)報告。"""
     fixtures, output = tmp_path / "fixtures", tmp_path / "out"
     fixtures.mkdir()
@@ -623,9 +694,11 @@ def _baseline_report(monkeypatch, tmp_path, *, truncated):
     async def run_agent(cfg, profile, system, user, hub, meta=None, **kw):
         if meta is not None and truncated:
             meta["finish_reason"] = "length"
+            meta["input_completeness"] = "complete"   # 端點回報讀完了
             meta["completion_tokens"] = profile.max_output_tokens
         elif meta is not None:
             meta["finish_reason"] = "stop"
+            meta["input_completeness"] = read
         return '{"summary": "對照", "findings": []}'
 
     monkeypatch.setattr(pipeline, "run_agent", run_agent)
@@ -642,3 +715,10 @@ def test_baseline被截斷時報告標出truncated(monkeypatch, tmp_path):
 def test_baseline沒截斷時truncated為False(monkeypatch, tmp_path):
     report = _baseline_report(monkeypatch, tmp_path, truncated=False)
     assert report["truncated"] is False
+
+
+@pytest.mark.parametrize("read", ["truncated", "unknown"])
+def test_baseline輸入沒讀完也算不完整(monkeypatch, tmp_path, read):
+    """看著殘缺的 MR 審出來的對照組報告,一樣不能拿來比。"""
+    report = _baseline_report(monkeypatch, tmp_path, truncated=False, read=read)
+    assert report["truncated"] is True and report["input_completeness"] == read

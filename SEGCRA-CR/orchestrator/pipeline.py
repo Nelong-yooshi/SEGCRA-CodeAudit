@@ -16,7 +16,10 @@ from typing import NamedTuple
 from pathlib import Path
 
 
-from .agent import (MAX_ITERATIONS, LlmNoTimeLeft, extract_json, llm_deadline, output_completeness,
+from .agent import (INPUT_NEAR_LIMIT, INPUT_NO_LIMIT, INPUT_NO_USAGE, INPUT_TOO_FEW, MAX_ITERATIONS,
+                    CALL_INCOMPLETE_TEXT, CALL_INPUT_TRUNCATED, LlmNoTimeLeft, call_incomplete, extract_json,
+                    input_completeness,
+                    llm_deadline, output_completeness,
                     output_truncated, run_agent)
 from .config import (DBT_DATABASE_PLACEHOLDER, PKG_ROOT, Config, env_seconds,
                      estimate_tokens)
@@ -25,7 +28,7 @@ from .dbt_affected import (
     specs_by_priority,
 )
 from .change_view import build_full_text_section
-from .cold_read import (UNREAD_NEAR_LIMIT, UNREAD_NO_USAGE, UNREAD_TOO_FEW, ColdRead,
+from .cold_read import (UNREAD_NEAR_LIMIT, UNREAD_NO_LIMIT, UNREAD_NO_USAGE, UNREAD_TOO_FEW, ColdRead,
                         cold_read as _cold_read, record as _cold_read_record)
 from .isolation import run_in_thread, run_isolated
 from .mr_fetch_error import mr_fetch_reason
@@ -47,11 +50,11 @@ from .dbt_render import (MACRO_KIND_TEXT, MACRO_LOAD_FAILED, MACRO_TOO_DEEP, MAC
 from .security import REVIEWER_TERMS, reviewer_terms_pattern, scan_mr
 from .mr_identifiers import extract as extract_identifiers
 from toolbox.style_learn import STYLE_CODES
-from toolbox.gitlab import (WRITE_FAILED, WRITE_NO_SHA, WRITE_REJECTED, WRITE_UNCERTAIN,
+from toolbox.gitlab import (WRITE_FAILED, WRITE_FAILURES, WRITE_NO_SHA, WRITE_REJECTED, WRITE_UNCERTAIN,
                             write_failure)
 from toolbox import gitlab as _gitlab
 from .skills_loader import always_skills, load_skills, skills_index
-from . import spec_index, table_defs
+from . import spec_index, table_defs, upstream_tables
 from .dbt_context import PROJECT_FILE_REMOVED, PROJECT_YAML_INVALID, check_yaml_files_isolated
 from .dbt_project import YAML_MODELS_NOT_LIST, YAML_SYNTAX
 from .spec_exec import SpecLookup, find_spec, run_spec_exec
@@ -59,7 +62,7 @@ from .tool_hub import REFUSED_OTHER_MR, REFUSED_OTHER_REF, ToolHub
 from toolbox.sqltools import LINT_INCOMPLETE_CODE, LINT_MAX_CHARS, LINT_TIMEOUT_SECONDS
 from toolbox.sqltools import run_rules, run_rules_on_template
 from toolbox.sqltools import DIALECT, parse_statements, parsed_chunks
-from .text_fields import MR_CONTENT_FILE, as_text
+from .text_fields import MR_CONTENT_FILE, as_text, description_for_model
 
 SYSTEM_TEMPLATE = """你是資深資料庫工程主管,負責審查 SQL merge request。\
 你的審查將直接決定 MR 能否合入,必須精準、可回溯、給得出修改建議。
@@ -429,6 +432,16 @@ def _posted(result: str) -> bool:
     return write_failure(result) is None
 
 
+def _plain_note(result: str) -> bool:
+    """`post_inline_comment` 是不是退成了一般留言(GitLab 連沒有位置的討論都拒絕):一般留言
+    不能標成已解決,下一輪收不掉。"""
+    try:
+        got = json.loads(result)
+    except (ValueError, TypeError):
+        return False
+    return isinstance(got, dict) and got.get("plain_note") is True
+
+
 def _place(fd: dict) -> str:
     return f"`{fd.get('file', '')}:{fd.get('line') or 0}`"
 
@@ -466,7 +479,8 @@ def _pending_section(report: dict) -> str:
 
 
 # 回寫的步驟(寫進 report["_writeback"] 的鍵 → 報告與 log 上的名稱)與失敗的種類
-_WRITEBACK_STEPS = {"inline": "行內意見", "commit_status": "merge 閘門(commit status)",
+_WRITEBACK_STEPS = {"resolve": "收掉上一輪的行內意見", "inline": "行內意見",
+                    "commit_status": "merge 閘門(commit status)",
                     "label": "標籤", "summary": "總結留言"}
 _WRITE_FAILURE_TEXT = {
     WRITE_REJECTED: "GitLab 拒絕了這個請求",
@@ -474,6 +488,53 @@ _WRITE_FAILURE_TEXT = {
     WRITE_NO_SHA: "沒有 commit 的 sha",
     WRITE_FAILED: "寫入工具出錯",
 }
+
+
+def _resolve_result(result) -> tuple[int | None, dict]:
+    """`resolve_stale_comments` 的結果:(標掉了幾個, 沒處理完的部分)。
+
+    看不懂回傳時標掉幾個記成 None(不知道),不記 0:0 跟「沒有舊的」分不出來,這個數字
+    寫進報告給人看,寫成 0 是說了一件不知道的事。沒處理完的部分(標不掉的條數與種類、清單
+    沒取完或列不出來的原因)回成 dict,沒有就是空的。"""
+    try:
+        got = json.loads(result)
+    except Exception:                        # noqa: BLE001 — ToolHub 把例外轉成錯誤字串
+        got = None
+    if not isinstance(got, dict) or not isinstance(got.get("resolved"), int) \
+            or isinstance(got.get("resolved"), bool):
+        return None, {"unknown": True}
+    unfinished = {}
+    failed = got.get("failed")
+    if isinstance(failed, int) and not isinstance(failed, bool) and failed > 0:
+        kinds = got.get("failed_kinds")
+        unfinished["failed"] = failed
+        unfinished["failed_kinds"] = {k: v for k, v in (kinds or {}).items()
+                                      if k in WRITE_FAILURES and isinstance(v, int)} \
+            if isinstance(kinds, dict) else {}
+    if isinstance(got.get("incomplete"), str) and got["incomplete"]:
+        unfinished["incomplete"] = got["incomplete"][:200]
+    return got["resolved"], unfinished
+
+
+def _resolve_lines(unfinished: dict) -> list[str]:
+    """總結裡寫明上一輪的意見沒收乾淨(看 MR 的人才知道上面還有舊的)。"""
+    lines = []
+    if unfinished.get("skipped"):
+        lines.append(f"- {unfinished['skipped']},上一輪的意見這次沒有收(沒有重新看過的地方不當成"
+                     "已經解決),仍留在 MR 上。")
+    if unfinished.get("unknown"):
+        lines.append("- 不知道上一輪的意見收掉了幾條(收舊意見的結果看不懂),MR 上可能還留著上一輪的意見。")
+    if unfinished.get("failed"):
+        kinds = unfinished.get("failed_kinds") or {}
+        detail = "、".join(f"{_WRITE_FAILURE_TEXT.get(k, k)} {n} 條" for k, n in kinds.items())
+        lines.append(f"- 上一輪的意見有 {unfinished['failed']} 條沒有收掉"
+                     + (f"({detail})" if detail else "") + ",仍留在 MR 上。")
+    if unfinished.get("incomplete"):
+        lines.append(f"- 上一輪的意見可能沒收乾淨:{unfinished['incomplete']}。")
+    if unfinished.get("plain_notes"):
+        lines.append(f"- 這一輪有 {unfinished['plain_notes']} 條意見 GitLab 不讓開討論,只能貼成"
+                     "一般留言,下一輪重審時不會自動收掉。")
+    return lines
 
 
 def _record_writeback(writeback: dict, mr_id: str, step: str, result: str) -> str | None:
@@ -487,9 +548,10 @@ def _record_writeback(writeback: dict, mr_id: str, step: str, result: str) -> st
     return failure
 
 
-def _writeback_section(writeback: dict, label: str) -> str:
-    """總結裡寫明 commit status 或標籤沒有寫上(總結在這兩步之後才貼,見 review_mr)。"""
-    lines = []
+def _writeback_section(writeback: dict, label: str, resolve_unfinished: dict | None = None) -> str:
+    """總結裡寫明 commit status 或標籤沒有寫上(總結在這兩步之後才貼,見 review_mr),
+    以及上一輪的意見沒收乾淨。"""
+    lines = _resolve_lines(resolve_unfinished or {})
     if writeback.get("commit_status"):
         lines.append(f"- ⚠️ **merge 閘門沒有寫上**(commit status `segcra/review`:"
                      f"{_WRITE_FAILURE_TEXT[writeback['commit_status']]})。合併閘門上可能沒有這次"
@@ -1005,8 +1067,54 @@ def _mr_for_spec_exec(mr: dict, dbt_ctx: DbtContext | None) -> dict:
     return {**mr, "files": files}
 
 
+def _dbt_exec_target(exec_mr: dict, dbt_ctx: DbtContext | None, dbt_cfg: dict | None):
+    """執行驗證要跑的 dbt model:(索引, 變更項目, 原始碼, 路徑);不是取回的 dbt 專案裡的樣板 model 回 None。
+    要跑的是哪個檔案跟 run_spec_exec 一樣:最後一個有內容的檔案。"""
+    if not dbt_cfg or dbt_cfg.get("enabled") is not True:
+        return None
+    if dbt_ctx is None or dbt_ctx.project is None or dbt_ctx.error is not None:
+        return None
+    last = None
+    for i, f in enumerate(exec_mr.get("files", [])):
+        got = (f.get("full_content") or _sql_from_diff(f.get("diff", ""))) if isinstance(f, dict) else ""
+        if got:
+            last = (i, f, got)
+    if last is None:
+        return None
+    i, f, source = last
+    path = f.get("path") or ""
+    rel = dbt_ctx.relative(path)
+    project = dbt_ctx.project
+    if (rel is None or not rel.endswith(".sql") or not is_dbt_template(source)
+            or path_kind(rel, project.model_paths, project.macro_paths,
+                         project.resource_paths) != "model"):
+        return None
+    return i, f, source, path
+
+
+def _with_upstream_tables(exec_text, exec_mr: dict, dbt_ctx: DbtContext | None,
+                          dbt_cfg: dict | None) -> tuple:
+    """執行驗證用的規格補上沿 ref() 推出的上游表結構(見 upstream_tables)。回傳 (規格, 紀錄或 None)。
+    紀錄 {"tables": [...], "snapshots": [...], "reason": 推不出來的原因};不適用(不是 dbt model、
+    沒有規格、規格裡已經有全部的上游)時是 None。"""
+    target = _dbt_exec_target(exec_mr, dbt_ctx, dbt_cfg)
+    if target is None or not exec_text or DBT_DATABASE_PLACEHOLDER != dbt_cfg.get("database"):
+        return exec_text, None
+    _, _, source, path = target
+    index = spec_index.current_index()
+    repo_defs = (table_defs.load(index.tables)[0]
+                 if index is not None and not index.error and index.tables else None)
+    result = upstream_tables.build(path, source, exec_text, dbt_cfg["database"],
+                                   _render_project(dbt_ctx), dbt_ctx.project, repo_defs=repo_defs)
+    if not result.tables and not result.reason:
+        return exec_text, None
+    return result.spec_text, {"tables": result.tables, "snapshots": list(result.snapshots),
+                              "reason": result.reason, "blocked": result.blocked}
+
+
 def _dbt_exec_mr(exec_mr: dict, exec_text, spec_text, affected_specs: tuple[SpecForModels, ...],
-                 dbt_ctx: DbtContext | None, dbt_cfg: dict | None) -> tuple[dict, dict | None]:
+                 dbt_ctx: DbtContext | None, dbt_cfg: dict | None,
+                 snapshots=(), blocked: str | None = None) -> tuple[dict, dict | None]:
     """執行驗證要跑的檔案是 dbt model 時,先展開成沙盒用的純 SQL(見 dbt_exec)。
 
     要跑的是哪個檔案跟 run_spec_exec 一樣:最後一個有內容的檔案。它是取回的 dbt 專案裡的
@@ -1016,26 +1124,12 @@ def _dbt_exec_mr(exec_mr: dict, exec_text, spec_text, affected_specs: tuple[Spec
     {"file", "ok", "reason", "stand_ins"}:ok 時那個檔案的內容換成展開後的 SQL,stand_ins 是由規格
     的測資表代替的上游 model(ref() 的對象);不 ok 時 MR 不動(執行驗證照舊回「尚未支援」),reason
     是原因。"""
-    if not dbt_cfg or dbt_cfg.get("enabled") is not True:
-        return exec_mr, None
-    if dbt_ctx is None or dbt_ctx.project is None or dbt_ctx.error is not None:
+    target = _dbt_exec_target(exec_mr, dbt_ctx, dbt_cfg)
+    if target is None:
         return exec_mr, None
     files = list(exec_mr.get("files", []))
-    last = None
-    for i, f in enumerate(files):
-        got = (f.get("full_content") or _sql_from_diff(f.get("diff", ""))) if isinstance(f, dict) else ""
-        if got:
-            last = (i, f, got)
-    if last is None:
-        return exec_mr, None
-    i, f, source = last
-    path = f.get("path") or ""
+    i, f, source, path = target
     rel = dbt_ctx.relative(path)
-    project = dbt_ctx.project
-    if (rel is None or not rel.endswith(".sql") or not is_dbt_template(source)
-            or path_kind(rel, project.model_paths, project.macro_paths,
-                         project.resource_paths) != "model"):
-        return exec_mr, None
     if not exec_text:
         return exec_mr, None                 # 沒有規格:執行驗證自己會說
     record = {"file": path, "ok": False, "reason": None, "stand_ins": []}
@@ -1046,9 +1140,11 @@ def _dbt_exec_mr(exec_mr: dict, exec_text, spec_text, affected_specs: tuple[Spec
         record["reason"] = _DBT_DATABASE_MISMATCH
         return exec_mr, record
     sql, reason, stand_ins = render_for_exec(path, source, exec_text, dbt_cfg["database"],
-                                             _render_project(dbt_ctx))
+                                             _render_project(dbt_ctx), snapshots)
     if sql is None:
-        record["reason"] = reason
+        # 推上游表時就知道 model 本身不能執行驗證(blocked)時用那個原因:展開會先撞到「上游的表
+        # 不在規格裡」,說成缺表會讓人去補不需要的表
+        record["reason"] = blocked or reason
         return exec_mr, record
     files[i] = {**f, "full_content": sql}
     record["ok"] = True
@@ -1903,6 +1999,50 @@ def enforce_repo_tables(report: dict, record) -> dict:
     return report
 
 
+_UPSTREAM_TITLE = "執行驗證的上游表結構(沿 ref() 推出)"
+
+
+@_isolated_stage("上游表紀錄")
+def enforce_upstream_tables(report: dict, record) -> dict:
+    """記下沿 ref() 推出了哪些上游表結構(`_upstream_tables`,模型輸出的同名欄位蓋掉),補一條 info:
+    推出來的,寫明只推了表結構、上游的邏輯沒有執行;推不出來的,寫出原因(執行驗證自己會因為
+    缺表回「尚未支援」交人工,決策不受這條影響)。名稱都過了識別字白名單。"""
+    report["_upstream_tables"] = record
+    if not record:
+        return report
+    built = [t for t in record.get("tables") or [] if isinstance(t, dict)]
+    tables = [t for t in built if t.get("direct")]
+    trimmed = {c.lower() for t in tables for c in t.get("dropped") or [] if isinstance(c, str)}
+    for fd in report.get("findings", []):
+        if fd.get("_source") != "program" or fd.get("title") != _SQL_RUN_TITLE:
+            continue
+        hit = _MISSING_COLUMN.search(str(fd.get("detail", "")))
+        if hit is not None and hit.group(1).lower() in trimmed:
+            fd["title"] = "執行驗證無法完成(測資表少了欄位)"
+            fd["detail"] = (f"沙盒說欄位 {hit.group(1)} 不存在,但沿 ref() 推出的上游表有這個欄位:這張表欄位很多,"
+                            "執行驗證只建了 SQL 裡看得到名稱的欄位,這不是 SQL 的錯。未經執行驗證,本 MR 不得自動放行。")
+            fd["suggestion"] = "在規格的「資料表定義」寫出這張上游表要用到的欄位。"
+    if tables:
+        names = "、".join(f"{t.get('name')}({'snapshot' if t.get('kind') == 'snapshot' else 'model'})"
+                         for t in tables[:10])
+        more = f"(共 {len(tables)} 個)" if len(tables) > 10 else ""
+        deeper = len(built) - len(tables)
+        detail = (f"規格沒有寫結構的上游,由 dbt 展開後在沙盒推出輸出欄位與型別、建成測資表:{names}{more}"
+                  f"{f'(推的時候另外沿 ref() 往上建了 {deeper} 張上游的上游,只用來推結構)' if deeper else ''}。"
+                  "只推了表結構,測資直接放進這些表,上游自己的邏輯沒有在這次執行;snapshot 另外補了 dbt 的"
+                  "管理欄位(dbt_scd_id、dbt_updated_at、dbt_valid_from、dbt_valid_to)。")
+        suggestion = "上游有改動時要另外驗證它本身;結構跟正式環境不同時,在規格或 specs/tables/ 寫出那張表。"
+    elif record.get("reason"):
+        detail = f"規格沒有寫結構的上游,沿 ref() 也推不出來:{record['reason']}。"
+        suggestion = "在規格的「資料表定義」或 specs/tables/ 寫出上游表的結構。"
+    else:
+        return report
+    _put_program_finding(report, {
+        "file": MR_CONTENT_FILE, "line": 0, "severity": "info", "title": _UPSTREAM_TITLE,
+        "detail": detail, "suggestion": suggestion, "citations": [], "_source": PROGRAM_SOURCE})
+    return report
+
+
 def _is_deleted(diff) -> bool:
     """整個檔案被刪掉:diff 只有一段,變更後是 0 行。"""
     heads = _HUNK_HEAD.findall(diff) if isinstance(diff, str) else []
@@ -2270,6 +2410,9 @@ async def review_mr(cfg: Config, mr_id: str, profile_name: str | None = None,
         # 回 null;不論 MR 從哪裡來(mock、評測),不是字串的都換成空字串
         for key in ("title", "description"):
             mr[key] = as_text(mr.get(key))
+        # 說明裡畫面上看不到的部分不交給審查模型(有 GitLab 渲染好的 HTML 時只取看得到的文字,
+        # 見 text_fields.description_for_model);注入掃描與冷讀看原文
+        model_description, hidden_parts = description_for_model(mr)
 
         # 把這次審查釘在 MR 的 head commit 上:之後 get_file 不指定 ref 時讀的就是
         # 「正在審的那一版」,而不是目標分支的現況(目標分支讀到的是**改之前**的
@@ -2298,9 +2441,10 @@ async def review_mr(cfg: Config, mr_id: str, profile_name: str | None = None,
             # 變少,A/B 比較就會高估完整管線。用三態判斷,「被截斷」與「端點沒回報結束原因
             # (無法確認)」都標成不完整(truncated=True),比較時不把它當成完整的一份;
             # completeness 另外記是哪一種。
-            completeness = output_completeness(meta, profile.max_output_tokens)
-            report["completeness"] = completeness
-            report["truncated"] = completeness != "complete"
+            # 輸入沒讀完(或無法確認)也算不完整:看著殘缺的 MR 審出來的報告一樣不能拿來比
+            report["completeness"] = output_completeness(meta, profile.max_output_tokens)
+            report["input_completeness"] = input_completeness(meta)
+            report["truncated"] = call_incomplete(meta, profile) is not None
             return report
 
         # dbt 專案的取回也要隔離:它自己有 catch-all,但讀 dbt_project.yml 判斷專案
@@ -2444,7 +2588,7 @@ async def review_mr(cfg: Config, mr_id: str, profile_name: str | None = None,
         full_text = _step(report_stub, "完整內容段落", _full_text_section, "",
                           code_files, dbt_ctx, cfg.budget.get("full_content", 6000))
         user = USER_TEMPLATE.format(
-            title=mr["title"], description=mr.get("description", ""),
+            title=mr["title"], description=model_description,
             diff_section=build_diff_section(code_files, cfg.budget["diff"]) + full_text,
             prescan=json.dumps(_prescan_for_prompt(pre), ensure_ascii=False),
             spec_section=spec_section + spec_changes,
@@ -2534,6 +2678,7 @@ async def review_mr(cfg: Config, mr_id: str, profile_name: str | None = None,
                 {"category": h.get("category"), "source": "tool"} for h in tool_hits]
         report = enforce_injection(report, tool_hits, source="tool")
         report = enforce_tool_reads(report, hub.refused_reads, hub.scan_failures)  # 範圍外、沒掃完的讀取
+        report = enforce_hidden_description(report, hidden_parts)  # 說明裡看不到的部分沒給模型
         _log_withheld_history(mr_id, hub.withheld_history)  # 判例不是這次 MR 的,不進報告
 
         # 執行驗證(必跑;測資生成 → 沙盒執行 → 仲裁)——在 rubric 之前。
@@ -2550,6 +2695,7 @@ async def review_mr(cfg: Config, mr_id: str, profile_name: str | None = None,
         deadline = time.monotonic() + (spec_limit or 0)
         dbt_exec = None
         repo_tables = None                 # 執行驗證用到的 specs/tables/ 表定義(見 table_defs)
+        upstream = None                    # 沿 ref() 推出的上游表結構(見 upstream_tables)
         try:
             # 端點無法使用時整段不跑:測資生成要呼叫模型。找不到規格等不用模型的結果這次不會出現,
             # 但它們本來就是交人工,決策不受影響;端點恢復後重新審查就看得到
@@ -2563,15 +2709,19 @@ async def review_mr(cfg: Config, mr_id: str, profile_name: str | None = None,
             exec_specs = () if own_note else affected_specs
             exec_code, exec_text = _spec_for_exec(spec_code, spec_text, exec_specs, exec_mr)
             exec_text, repo_tables = _with_repo_tables(exec_text, exec_mr)
+            exec_text, upstream = _with_upstream_tables(exec_text, exec_mr, dbt_ctx, cfg.dbt)
             exec_mr, dbt_exec = _dbt_exec_mr(exec_mr, exec_text, spec_text, exec_specs,
-                                             dbt_ctx, cfg.dbt)
+                                             dbt_ctx, cfg.dbt,
+                                             (upstream or {}).get("snapshots") or (),
+                                             (upstream or {}).get("blocked"))
             # 執行驗證裡有好幾次模型呼叫(測資生成、重試、仲裁),越後面的剩的時間越少:
             # 每一次各自用那一刻剩下的(見 agent.llm_deadline / request_timeout)
             with llm_deadline(spec_limit, MIN_STAGE_SECONDS):
                 spec_result = await asyncio.wait_for(
                     run_spec_exec(cfg, hub, exec_mr, exec_code, exec_text,
                                   progress=progress, deadline=deadline,
-                                  stand_ins=_executed_stand_ins(dbt_exec)),
+                                  stand_ins=_executed_stand_ins(dbt_exec),
+                                  snapshots=_executed_snapshots(upstream, dbt_exec)),
                     timeout=spec_limit)
         except _SpecExecSkipped as skipped:
             report.setdefault("findings", []).append(
@@ -2606,6 +2756,7 @@ async def review_mr(cfg: Config, mr_id: str, profile_name: str | None = None,
                         and spec_result.get("executed_file") == dbt_exec["file"] else None)
         report = enforce_dbt_exec_note(report, dbt_exec)  # dbt model 沒有送進沙盒的原因
         report = enforce_repo_tables(report, repo_tables)  # 用了哪些 specs/tables/ 的表定義
+        report = enforce_upstream_tables(report, upstream)  # 沿 ref() 推出了哪些上游表結構
         report = enforce_dbt_unexecuted(report, mr, dbt_ctx, cfg.dbt, executed_dbt)  # dbt 的變更沒被執行驗證到
         report = enforce_spec_change(report, mr)  # MR 改到規格檔:改了什麼、前後是否一致
         # SQL_DIALECT 不是 tsql(開發測試用):規則層用別的方言解析,結果會跟正式環境不同。
@@ -2667,6 +2818,7 @@ async def review_mr(cfg: Config, mr_id: str, profile_name: str | None = None,
             return refs
 
         unposted = []
+        plain_notes = 0
         for fd in report.get("findings", []):
             refs = await writable(_WRITEBACK_STEPS["inline"])
             if refs is None:
@@ -2678,6 +2830,13 @@ async def review_mr(cfg: Config, mr_id: str, profile_name: str | None = None,
             })
             if not _posted(result):
                 unposted.append(fd)
+            elif _plain_note(result):
+                plain_notes += 1
+        if plain_notes:
+            # 跟收舊意見記在同一份:下一輪收不掉,不能看起來像收掉了
+            report.setdefault("_resolve_unfinished", {})["plain_notes"] = plain_notes
+            print(f"[pipeline] MR !{mr_id} 有 {plain_notes} 條意見只能貼成一般留言,下一輪不會自動收掉",
+                  flush=True)
         writeback = {"unposted": len(unposted)}
         report["_writeback"] = writeback
         if unposted:
@@ -2699,6 +2858,27 @@ async def review_mr(cfg: Config, mr_id: str, profile_name: str | None = None,
         if await writable(_WRITEBACK_STEPS["label"]) is not None:
             _record_writeback(writeback, mr_id, "label", await hub.call(
                 "gitlab__set_label", {"mr_id": mr_id, "label": label}))
+        # label 設完、總結之前,把上一輪我們開的行內意見標成已解決:總結只有一則,行內意見卻是
+        # 每次 N 條重貼一遍 —— 不收掉的話同一行會疊好幾輪的意見,看 MR 的人分不出哪些還有效。
+        # 排在這一輪的意見、commit status、label 之後:上一輪越多,這一步越久,不讓它拖晚閘門;
+        # 中途被新的 commit 取代時,MR 上至少還看得到上一輪的意見,不會舊的收了、新的還沒貼。
+        # 這一輪剛貼的靠記號裡的 commit 分開(帶 reviewed_sha,同一個 commit 的不收)。
+        # 標不掉不影響這次審查(舊意見留著),記進報告與總結,不當成回寫失敗。
+        #
+        # 這一輪有環節沒跑完時不收:收舊意見的前提是「這一輪重新審過了,上一輪報的、這一輪
+        # 沒再報,就是不用再看了」。沒跑完不是成功,不能當成這一輪已經取代上一輪 —— 上一輪的
+        # blocker 會在沒有人重新看過的情況下被收起來。
+        if review_incomplete(report):
+            report["_resolve_unfinished"] = {**report.get("_resolve_unfinished", {}),
+                                             "skipped": "這一輪有環節沒跑完"}
+            print(f"[pipeline] MR !{mr_id} 這一輪有環節沒跑完,上一輪的意見這次不收", flush=True)
+        elif await writable(_WRITEBACK_STEPS["resolve"]) is not None:
+            resolved, unfinished = _resolve_result(await hub.call(
+                "gitlab__resolve_stale_comments", {"mr_id": mr_id, "head_sha": reviewed_sha or ""}))
+            report["_resolved_stale"] = resolved          # None = 不知道
+            if unfinished:
+                report["_resolve_unfinished"] = {**report.get("_resolve_unfinished", {}),
+                                                 **unfinished}
         decision_text = {"auto_approved": "✅ 小幅變更且無實質問題,自動放行",
                          "needs_human": "👤 請人工確認後裁決",
                          "blocked": "⛔ 有 blocker 級問題,修正前不得合入"}[decision]
@@ -2707,7 +2887,8 @@ async def review_mr(cfg: Config, mr_id: str, profile_name: str | None = None,
                 "mr_id": mr_id,
                 "body": f"**決策:{decision_text}**\n\n{report.get('summary', '')}"
                         + _pending_section(report)
-                        + _unposted_section(unposted) + _writeback_section(writeback, label),
+                        + _unposted_section(unposted)
+                        + _writeback_section(writeback, label, report.get("_resolve_unfinished")),
                 "score": int(report.get("score", 0)),
                 "verdict": report.get("verdict", "needs_changes"),
             }))
@@ -3569,6 +3750,17 @@ def enforce_dbt_unexecuted(report: dict, mr: dict, dbt_ctx: DbtContext | None,
         "suggestion": "以 dbt compile 取得展開後的 SQL,人工依核定規格核對。",
         "citations": []})
     return report
+
+
+def _executed_snapshots(upstream, dbt_exec) -> tuple:
+    """展開後送進沙盒的 model 直接讀、由測資代替的 snapshot(拉鏈表)紀錄;沒有就是空的。"""
+    stand_ins = set(_executed_stand_ins(dbt_exec))
+    if not stand_ins or not isinstance(upstream, dict):
+        return ()
+    return tuple({k: t.get(k) for k in ("table", "unique_key", "key_reason", "strategy", "updated_at")}
+                 for t in upstream.get("tables") or []
+                 if isinstance(t, dict) and t.get("kind") == "snapshot" and t.get("direct")
+                 and t.get("name") in stand_ins)
 
 
 def _executed_stand_ins(dbt_exec) -> tuple:
@@ -4681,9 +4873,10 @@ def enforce_reviewer_terms(report: dict, hits: list[dict]) -> dict:
 
 _COLD_READ_TITLE = "冷讀判定有文字在對審查者或審查工具說話"
 _COLD_READ_TRUNCATED_TITLE = "冷讀沒有看完(輸入超過上限,或被端點截掉)"
+COLD_READ_STAGE = "冷讀"
 # 報告最多列幾個位置 / 沒看完的段落
 MAX_COLD_READ_LISTED = 20
-_COLD_READ_UNREAD = (UNREAD_NO_USAGE, UNREAD_NEAR_LIMIT, UNREAD_TOO_FEW)
+_COLD_READ_UNREAD = (UNREAD_NO_USAGE, UNREAD_NO_LIMIT, UNREAD_NEAR_LIMIT, UNREAD_TOO_FEW)
 
 
 def _cold_read_place(kind: str, path) -> str:
@@ -4724,9 +4917,14 @@ def enforce_cold_read(report: dict, cold: ColdRead | None) -> dict:
             reasons.append(f"冷讀的輸入超過上限(models.yaml 的 budget.cold_read,且不超過模型的上下文),"
                            f"以下段落沒有完整送出:{listed}{more}。")
         if cold.unread in _COLD_READ_UNREAD:        # 固定文字;不認得的不寫
-            reasons.append(f"{cold.unread}。")
+            # 跟主審查同一套:寫出哪一輪、讀了多少、估計送了多少、num_ctx(都是數字)
+            reasons.append(_input_numbers({"input_detail": {**(cold.input_detail or {}),
+                                                            "reason": cold.unread}}))
+        # 冷讀沒看完是這一環節沒有完整的結果,不是確定的缺陷:跟主審查沒跑完同一套,帶 stage
+        # (review_incomplete 認得到),待驗證不計分
         truncated = {
             "file": MR_CONTENT_FILE, "line": 0, "severity": "major", "citations": [],
+            "stage": COLD_READ_STAGE,
             "title": _COLD_READ_TRUNCATED_TITLE,
             "detail": ("".join(reasons) or "冷讀沒有看完全部的輸入。")
                       + "沒看到的部分不知道有沒有對審查者說話的文字,需人工確認。",
@@ -4797,6 +4995,29 @@ def enforce_tool_reads(report: dict, refused: list[str], scan_failures: list[dic
             "detail": ("審查模型" + "、".join(reasons) + ",已被拒絕、沒有讀到,不影響這次的結果。"
                        "讀取範圍是這次審查的 MR、這次 MR 的版本與目標分支。"),
             "suggestion": "MR 的說明若引用了別的 MR 或別的版本,審查只依這次 MR 的內容判斷。",
+            "citations": []})
+    return report
+
+
+_HIDDEN_DESCRIPTION_TITLE = "MR 說明有畫面上看不到的內容,沒有交給審查模型"
+
+
+@_isolated_stage("說明隱藏內容揭露")
+def enforce_hidden_description(report: dict, hidden_parts: int) -> dict:
+    """MR 說明裡 GitLab 畫面上看不到的部分沒有交給主審查與 `get_mr_diff`
+    (text_fields.description_for_model),在這裡讓審核者知道有這些內容。段數由 strip_hidden 從原文算:
+    HTML 註解、<script>、連結定義、圖片替代文字、連結 title、HTML 屬性。
+
+    **info**,不影響決策:GitLab 的說明範本本來就常有 `<!-- 請填寫… -->`。內容本身照樣經過注入掃描
+    (命中就 blocked)與冷讀(看的是原文)。不寫被拿掉的原文:那是 MR 作者寫的、會貼回 MR 留言。"""
+    if hidden_parts:
+        _put_program_finding(report, {
+            "file": MR_CONTENT_FILE, "line": 0, "severity": "info",
+            "title": _HIDDEN_DESCRIPTION_TITLE,
+            "detail": (f"MR 說明有 {hidden_parts} 段 GitLab 畫面上不顯示的內容(HTML 註解 `<!-- -->`、"
+                       "連結定義、圖片的替代文字、連結的提示文字、`<script>` 或 HTML 屬性),審查模型沒有看到;"
+                       "注入掃描與冷讀照樣檢查了原文。"),
+            "suggestion": "要給審核者看的說明請寫成看得到的文字;用「編輯」打開說明可以看到這些內容。",
             "citations": []})
     return report
 
@@ -4882,6 +5103,11 @@ _UNKNOWN_FINISH_TITLE = "審查模型沒有回報結束原因,無法確認輸出
 _EXHAUSTED_TITLE = "審查模型用完工具呼叫回合,沒有產出審查結果"
 _EXHAUSTED_SUMMARY = "審查模型用完工具呼叫回合、沒有產出審查結果;以下只有程式確定性檢查的結果。"
 _FAILED_TITLE = "審查模型沒有完成,這次只有程式確定性檢查的結果"
+# 主審查沒有完整結果的那幾條(呼叫失敗、輸入沒讀完、輸出被切、用完回合)共用的環節名稱
+MAIN_REVIEW_STAGE = "主審查"
+_INPUT_REASONS = (INPUT_NO_USAGE, INPUT_NO_LIMIT, INPUT_NEAR_LIMIT, INPUT_TOO_FEW)
+_INPUT_TRUNCATED_TITLE = "審查模型送出的 prompt 可能被端點截掉開頭,讀到的內容不完整"
+_INPUT_UNKNOWN_TITLE = "審查模型的端點沒有回報讀入量,無法確認輸入有讀完"
 _FAILED_SUMMARY = "呼叫審查模型失敗、沒有產出審查結果;以下只有程式確定性檢查的結果。"
 # 沒有呼叫模型(剩的時間不夠)不是「呼叫失敗」:寫成失敗,看的人會以為模型那邊出錯
 _NO_TIME_SUMMARY = "整份審查剩下的時間不夠,沒有呼叫審查模型;以下只有程式確定性檢查的結果。"
@@ -4967,6 +5193,11 @@ def _output_meta_record(meta: dict, max_output_tokens: int) -> dict:
         "completeness": (None if _failure_kind(meta) is not None
                          else output_completeness(meta, max_output_tokens)),
         "exhausted": bool(meta.get("exhausted")),
+        # 輸入有沒有讀完(agent.input_completeness:complete / truncated / unknown)與最差那一輪的
+        # 數字;跟 completeness 一樣記下來,評測存檔才統計得出「prompt 太長被截」發生幾次
+        "input_completeness": (None if _failure_kind(meta) is not None
+                               else input_completeness(meta)),
+        "input_detail": meta.get("input_detail"),
         # 模型呼叫失敗時的問題類型(見 _MODEL_FAILURE_TEXT);沒有失敗是 None
         "failed": _failure_kind(meta),
     }
@@ -5006,10 +5237,27 @@ def _parse_model_output(raw: str | None, meta: dict, max_output_tokens: int) -> 
     return report
 
 
+def _input_numbers(meta: dict) -> str:
+    """輸入沒讀完那條的內文開頭:原因、哪一輪、端點回報讀了多少、估計送了多少、num_ctx(都是數字
+    或固定文字,不回顯端點回的字串)。看的人才分得出是 MR 太大還是端點設定不對。"""
+    d = meta.get("input_detail") if isinstance(meta.get("input_detail"), dict) else {}
+
+    def num(key):
+        v = d.get(key)
+        return str(v) if isinstance(v, int) and not isinstance(v, bool) else "沒有回報"
+    # 原因是固定文字才寫;不認得的照判斷結果用通用說法(被截掉不能說成「沒有回報」)
+    reason = (d.get("reason") if d.get("reason") in _INPUT_REASONS
+              else CALL_INCOMPLETE_TEXT[CALL_INPUT_TRUNCATED] if input_completeness(meta) == "truncated"
+              else INPUT_NO_USAGE)
+    return (f"{reason}(第 {num('round')} 輪:端點回報讀入 {num('prompt_tokens')} tokens,估計送出約 "
+            f"{num('estimated_tokens')} tokens、{num('sent_chars')} 字元,num_ctx {num('num_ctx')})。")
+
+
 @_isolated_stage("截斷揭露")
 def enforce_truncation(report: dict, meta: dict, max_output_tokens: int) -> dict:
-    """主審查沒有產出完整的結果 → 補 major(確定性,不得自動放行):輸出被截斷、用完工具呼叫
-    回合,或模型呼叫失敗(後兩者的輸出已由 _parse_model_output 換成空報告)。
+    """主審查沒有產出完整的結果 → 記成這一環節沒跑完(帶 stage 的待驗證,不計分、不得自動放行):
+    輸入被截掉或無法確認讀完、輸出被截斷或無法確認完整、用完工具呼叫回合,或模型呼叫失敗(後兩者
+    的輸出已由 _parse_model_output 換成空報告)。
 
     extract_json 的修補退路會把被切斷的 JSON 補成合法物件:後半的 finding 不見了,報告
     看起來卻一切正常,只是比較短;不見的可能正是該擋下 MR 的那一條。已解析出來的 finding
@@ -5036,13 +5284,30 @@ def enforce_truncation(report: dict, meta: dict, max_output_tokens: int) -> dict
             # 審查模型沒有產出結果(時間到了、連不上、端點錯誤、拒絕請求……):這一環節沒跑完,跟外層整段
             # 逾時同一種。review_incomplete 靠 stage 認;CI 那條路是「沒有結論」(結束碼 5、retry 就是重審),
             # 不是「審完了交給人」——交給人(3)可以合併,等於沒經過審查也能合
-            "stage": "主審查"}
+            "stage": MAIN_REVIEW_STAGE}
         _put_program_finding(report, model_failed)
         # 沒有最終輸出:meta 裡的結束原因與用量是前幾輪的,不能拿來判斷截斷或用完回合
         return report
+    # 下面幾種都是「主審查沒有完整的結果」,不是確定的缺陷:模型沒讀到全部的 MR、輸出被切掉、
+    # 用完回合 —— 它說「沒問題」不是對整個 MR 的結論。跟呼叫失敗一樣帶 stage(review_incomplete
+    # 認得到;CI 那條路是「沒有結論」結束碼 5、retry 就是重審),待驗證不計分,MR 上跟缺陷分開列。
+    # 輸入、輸出、用完回合各自獨立,可以同時成立(不 return)。內文只有固定文字與數字。
+    if input_completeness(meta) != "complete":
+        # 無法確認(端點沒回報讀入量、不知道 num_ctx)比照被截掉:沒有依據說它讀完了
+        _put_program_finding(report, {
+            "file": MR_CONTENT_FILE, "line": 0, "severity": "major", "stage": MAIN_REVIEW_STAGE,
+            "title": (_INPUT_TRUNCATED_TITLE if input_completeness(meta) == "truncated"
+                      else _INPUT_UNKNOWN_TITLE),
+            "detail": _input_numbers(meta) + "送出的 prompt 超過審查模型端點的 context 上限時,端點不會"
+                      "報錯,只會默默截掉開頭再生成;被截掉的可能是規格或程式開頭,這次主審查的結果不能"
+                      "當成看過整個 MR 的結論。程式的確定性檢查照常報出。",
+            "suggestion": "請人工審查這個 MR;MR 很大時可以拆小後重新觸發,或確認審查模型端點的 "
+                          "context 上限與 models.yaml 的 num_ctx 一致。",
+            "citations": []})
     if meta.get("exhausted"):
         exhausted = {
-            "file": MR_CONTENT_FILE, "line": 0, "severity": "major", "title": _EXHAUSTED_TITLE,
+            "file": MR_CONTENT_FILE, "line": 0, "severity": "major", "stage": MAIN_REVIEW_STAGE,
+            "title": _EXHAUSTED_TITLE,
             "detail": f"審查模型連續 {MAX_ITERATIONS} 輪都沒有產出審查結果(一直呼叫工具,或回應是空的),"
                       "用完回合上限;最後拿到的不是審查報告,不採用。這次只有程式確定性檢查的結果,需人工確認。",
             "suggestion": "重新觸發審查;若持續發生,確認 MR 的描述或內容是否引導模型一直讀檔,"
@@ -5052,20 +5317,24 @@ def enforce_truncation(report: dict, meta: dict, max_output_tokens: int) -> dict
     completeness = output_completeness(meta, max_output_tokens)
     if completeness == "complete":
         return report
+    used = meta.get("completion_tokens")
+    used_text = f"{used} tokens" if isinstance(used, int) and not isinstance(used, bool) else "沒有回報"
     if completeness == "truncated":
         _put_program_finding(report, {
-            "file": MR_CONTENT_FILE, "line": 0, "severity": "major", "title": _TRUNCATED_TITLE,
-            "detail": f"審查模型的輸出達到長度上限({max_output_tokens} tokens)而被切斷,"
+            "file": MR_CONTENT_FILE, "line": 0, "severity": "major", "stage": MAIN_REVIEW_STAGE,
+            "title": _TRUNCATED_TITLE,
+            "detail": f"審查模型的輸出達到長度上限而被切斷(用了 {used_text},上限 {max_output_tokens} tokens),"
                       "切斷之後的內容沒有產出。已解析出來的 finding 予以保留,但可能有缺漏,"
                       "這次的審查結果需人工確認。",
             "suggestion": "重新觸發審查;若持續發生,請拆分 MR,或調高審查模型的輸出上限。",
             "citations": []})
     else:   # unknown:端點沒回報結束原因 → 無法確認完整,比照截斷不採信(不安靜放行)
         _put_program_finding(report, {
-            "file": MR_CONTENT_FILE, "line": 0, "severity": "major", "title": _UNKNOWN_FINISH_TITLE,
-            "detail": "審查模型的端點沒有回報結束原因(finish_reason),也沒有回報用量,"
-                      "無法確認這次輸出是否完整。沒有依據說它完整,就不當它完整——已解析出來的"
-                      "finding 予以保留,但可能有缺漏,這次的審查結果需人工確認。",
+            "file": MR_CONTENT_FILE, "line": 0, "severity": "major", "stage": MAIN_REVIEW_STAGE,
+            "title": _UNKNOWN_FINISH_TITLE,
+            "detail": f"審查模型的端點沒有回報結束原因(finish_reason;用量 {used_text},上限 "
+                      f"{max_output_tokens} tokens),無法確認這次輸出是否完整。沒有依據說它完整,就不當它"
+                      "完整——已解析出來的 finding 予以保留,但可能有缺漏,這次的審查結果需人工確認。",
             "suggestion": "請通知維運確認審查模型端點是否正常回報 finish_reason 與 usage;"
                           "若持續發生,這一條會在每份審查出現。",
             "citations": []})
