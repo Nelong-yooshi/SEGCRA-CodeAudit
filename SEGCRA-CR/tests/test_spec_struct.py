@@ -600,14 +600,41 @@ def test_組合的取捨附進報告_形狀檢查也留著():
     assert spec_exec._shape_check(copy.deepcopy(plan))[0]["combinations"] == plan["combinations"]
 
 
-def test_金額先取整時_資料與門檻邊界都是整數():
-    """取整之後 49999.99 這種邊界不會出現:邊界要是 49999、100001,資料也照整數產生,
-    不然取整模式的門檻邊界全部產生不出來(變成一堆覆蓋缺口)。"""
-    ir = spec_struct.norm_ir({**copy.deepcopy(EXAMPLE_RM1), "amount_cast_int": True})
-    plan, gaps = spec_struct.build_plan(ir, RM1_SPEC)
-    amounts = [r[7] for c in plan["cases"] for r in c["rows"] if r[0] == "txn_log_net"]
-    assert amounts and all("." not in str(a) or str(a).endswith(".00") or Decimal(str(a)) == int(Decimal(str(a)))
-                           for a in amounts)
-    _, gaps_dec = spec_struct.build_plan(spec_struct.norm_ir(copy.deepcopy(EXAMPLE_RM1)), RM1_SPEC)
-    assert len(gaps) <= len(gaps_dec), (gaps, gaps_dec)
-    assert any(c["note"].startswith("kiosk_outbound_amt=49999@") for c in plan["cases"])
+def _amounts(plan, table="txn_log_net", col=7):
+    return [Decimal(str(r[col])) for c in plan["cases"] for r in c["rows"] if r[0] == table]
+
+
+@pytest.mark.parametrize("extra", [{"amount_decimals": 0}, {"amount_cast_int": True}, {"amount_col": "op_code"}])
+def test_模型多給的欄位不收_金額照資料表定義帶小數(extra):
+    """norm_ir 整份留著模型輸出的話,模型多給一個欄位就能把金額全部變成整數,結構檢查照樣通過。"""
+    ir = {**copy.deepcopy(EXAMPLE_RM1), **extra}
+    assert spec_struct.validate(copy.deepcopy(ir), RM1_SPEC) == []
+    plan, _ = spec_struct.build_plan(spec_struct.norm_ir(ir), RM1_SPEC)
+    want, _ = spec_struct.build_plan(spec_struct.norm_ir(copy.deepcopy(EXAMPLE_RM1)), RM1_SPEC)
+    assert plan == want
+    amounts = _amounts(plan)
+    assert sum(a != int(a) for a in amounts) > len(amounts) / 2
+
+
+def test_收的欄位跟_SCHEMA_TEXT_一致():
+    import re
+    named = {w for line in re.findall(r"^- ([^:]+):|;(cols):", spec_struct.SCHEMA_TEXT, re.M)
+             for w in re.findall(r"[a-z_]+", " ".join(line))}
+    named |= {"cols"}
+    assert named == set(spec_struct.IR_FIELDS)
+
+
+@pytest.mark.parametrize("typ,want", [
+    ("DECIMAL(14,2)", 2), ("NUMERIC(18, 3)", 3), ("decimal(10)", 0), ("DECIMAL", 0), ("BIGINT", 0),
+    ("INT", 0), ("MONEY", 4), ("DECIMAL(14,2) NOT NULL", 2), ("FLOAT", 2)])
+def test_金額的小數位數照欄位型別(typ, want):
+    assert spec_struct._decimals(typ) == want
+
+
+def test_欄位是整數就產生整數():
+    ir = copy.deepcopy(EXAMPLE_R140)
+    ir["ddl"] = [ir["ddl"][0].replace("amount DECIMAL(14,2)", "amount BIGINT")]
+    plan, _ = spec_struct.build_plan(spec_struct.norm_ir(ir), R140_SPEC)
+    amounts = _amounts(plan, "txn_log", 4)
+    assert amounts and all(a == int(a) for a in amounts)
+    assert any(c["note"] == "total=499999@B1" for c in plan["cases"])

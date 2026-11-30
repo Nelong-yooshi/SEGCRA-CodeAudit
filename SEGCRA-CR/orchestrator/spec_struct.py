@@ -66,6 +66,19 @@ def _s2t(n: int) -> str:
     return f"{n // 3600:02d}{n % 3600 // 60:02d}{n % 60:02d}"
 
 
+def _decimals(typ: str) -> int:
+    """欄位型別放得下幾位小數:金額與餘額的最小單位照這個,整數欄位就產生整數,放得下小數就用小數測。"""
+    typ = (typ or "").upper()
+    m = re.match(r"(?:DECIMAL|NUMERIC|DEC)\b(?:\s*\(\s*\d+\s*(?:,\s*(\d+)\s*)?\))?", typ)
+    if m:
+        return int(m.group(1) or 0)
+    if re.match(r"(?:SMALL)?MONEY\b", typ):
+        return 4
+    if re.match(r"(?:FLOAT|REAL|DOUBLE)\b", typ):
+        return 2                             # 沒有固定位數,用到分
+    return 0
+
+
 def _unit(ir: dict) -> Decimal:
     return Decimal(1) / (10 ** ir.get("amount_decimals", 0))
 
@@ -186,8 +199,7 @@ def _in_window(ir, row, pert) -> bool:
 
 
 def _amt(ir, row, col=None) -> Decimal:
-    v = D(row[col or ir.get("amount_col", "amount")])
-    return Decimal(int(v)) if ir.get("amount_cast_int") else v
+    return D(row[col or ir.get("amount_col", "amount")])
 
 
 def metrics(ir: dict, rows: list, pert: dict | None = None) -> dict:
@@ -268,6 +280,8 @@ def _step(ir, name) -> Decimal:
         return Decimal(1)
     if kind == "ratio":
         return Decimal("0.01")
+    if kind == "last":
+        return Decimal(1) / (10 ** ir.get("balance_decimals", 0))
     return _unit(ir)
 
 
@@ -277,14 +291,9 @@ class Gen:
         self.n = 0
         self.seq = 0
         self.types = ddl_columns(ir["ddl"][0])
-        if ir.get("amount_cast_int"):
-            # 金額先取整再比:門檻邊界要是取整之後真的會出現的值(49999、100001),資料也照整數產生。
-            # 照資料表的小數位數產生的話,邊界是 49999.99 這種取整後不存在的值,全部產生不出來
-            ir["amount_decimals"] = 0
-        elif "amount_decimals" not in ir:
-            m = re.search(r"DECIMAL\(\s*\d+\s*,\s*(\d+)\s*\)",
-                          self.types.get(ir.get("amount_col", "amount"), ""))
-            ir["amount_decimals"] = int(m.group(1)) if m else 0
+        # 小數位數只照資料表定義(不看結構裡有沒有寫)
+        ir["amount_decimals"] = _decimals(self.types.get(ir.get("amount_col", "amount"), ""))
+        ir["balance_decimals"] = _decimals(self.types.get(ir.get("balance_col") or "", ""))
         self.cols = ir.get("cols") or list(self.types)
         self.acct_col = ir.get("acct_col", "account_id")
         self.gcols = _group_cols(ir)
@@ -385,7 +394,7 @@ class Gen:
             return t
         if typ.startswith("DATE"):
             return t.date()
-        if typ.startswith("DECIMAL"):
+        if re.match(r"DEC|NUMERIC|(?:SMALL)?MONEY|FLOAT|REAL", typ):
             return Decimal(self.rng.randint(2000, 200000))
         if "CHAR(6)" in typ and "TIME" in col.upper():
             return t.strftime("%H%M%S")
@@ -984,16 +993,22 @@ def generate(ir: dict, seed: int) -> tuple[Gen, list, list[str]]:
 
 # ─────────────────── 結構的檢查 ───────────────────
 
+# SCHEMA_TEXT 定義的欄位(tests 鎖住兩邊一致)
+IR_FIELDS = ("supported", "unsupported_reasons", "name", "ddl", "table", "cols", "acct_type",
+             "group_by", "window", "domains", "classes", "metrics", "branches", "blank_excluded",
+             "earlyjob", "balance_col", "order_cols")
+
+
 def norm_ir(j: dict) -> dict:
-    """模型給的 JSON → 產生器用的形狀(清單換成 tuple、補預設值)。"""
-    ir = dict(j)
+    """模型給的 JSON → 產生器用的形狀(清單換成 tuple、補預設值)。只收 SCHEMA_TEXT 定義的欄位:
+    模型多給的(例如指定金額的小數位數)不能改變產生器的行為。"""
+    ir = {k: j[k] for k in IR_FIELDS if k in j}
     ir["classes"] = {k: [tuple(p) for p in v] for k, v in j["classes"].items()}
     ir["metrics"] = {k: tuple(v) for k, v in j["metrics"].items()}
     ir["branches"] = [{"id": str(b["id"]), "conds": [tuple(c) for c in b["conds"]]} for b in j["branches"]]
     ir["domains"] = {k: list(v) for k, v in (j.get("domains") or {}).items()}
     ir["blank_excluded"] = bool(j.get("blank_excluded"))
     ir["earlyjob"] = j.get("earlyjob") or None
-    ir["amount_cast_int"] = bool(j.get("amount_cast_int"))
     return ir
 
 

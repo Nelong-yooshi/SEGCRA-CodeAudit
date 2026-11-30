@@ -8336,9 +8336,15 @@ MUTANTS.update({
 })
 
 MUTANTS.update({
- '取整:金額取整時照樣用資料表的小數位數產生': ("spec_struct.py",
-     '        if ir.get("amount_cast_int"):\n            # 金額先取整再比',
-     '        if False:\n            # 金額先取整再比'),
+ '金額:模型多給的欄位也收': ("spec_struct.py",
+     '    ir = {k: j[k] for k in IR_FIELDS if k in j}',
+     '    ir = dict(j)'),
+ '金額:小數位數不照資料表定義': ("spec_struct.py",
+     '        ir["amount_decimals"] = _decimals(self.types.get(ir.get("amount_col", "amount"), ""))',
+     '        ir.setdefault("amount_decimals", 0)'),
+ '金額:NUMERIC 當成整數': ("spec_struct.py",
+     'r"(?:DECIMAL|NUMERIC|DEC)\\b',
+     'r"(?:DECIMAL|DEC)\\b'),
 })
 
 
