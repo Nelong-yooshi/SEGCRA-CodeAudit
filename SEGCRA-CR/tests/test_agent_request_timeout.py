@@ -227,7 +227,7 @@ def test_時間已經到了也至少送一秒():
 
 def test_執行驗證只剩_100_秒_裡面的模型呼叫各自用那一刻剩的(monkeypatch, review):
     """整條 review_mr 走一次(review 這個 fixture 來自 test_review_truncation):執行驗證的上限
-    100 秒,裡面的測資生成看到的約 100 秒;同一環節後面的呼叫剩的更少(sleep 代替前一次
+    100 秒,裡面的測資生成看到的是扣掉後面幾段的時間(約 75 秒);同一環節後面的呼叫剩的更少(sleep 代替前一次
     模型呼叫花掉的時間)。測資生成、重試、仲裁都是這樣各自算。"""
     from orchestrator import pipeline, spec_exec
 
@@ -244,7 +244,9 @@ def test_執行驗證只剩_100_秒_裡面的模型呼叫各自用那一刻剩�
     monkeypatch.setattr(pipeline, "SPEC_EXEC_TIMEOUT_SECONDS", 100)
     report, _, _ = review(CLEAN_REPORT, STOP)
     assert report.get("_spec_exec"), "執行驗證要真的跑到"
-    assert len(seen) == 2 and 95 <= seen[0] <= 100, seen
+    # 測資生成比整段的上限早停,留時間跑測資與仲裁(spec_exec.GENERATE_STOP_BEFORE)
+    stop = 100 * (1 - spec_exec.GENERATE_STOP_BEFORE[1])
+    assert len(seen) == 2 and stop - 5 <= seen[0] <= stop, seen
     assert seen[1] <= seen[0] - 1, seen
 
 

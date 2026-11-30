@@ -5,7 +5,9 @@
 import asyncio
 import copy
 import json
+import sys
 import time
+import types
 
 import pytest
 
@@ -192,6 +194,7 @@ def test_原本的做法生到一半時間到_留下已經生出的案例(monkey
     monkeypatch.setattr(spec_exec, "call_incomplete", lambda meta, profile: None)
     got, gaps, _ = asyncio.run(spec_exec._generate_cases_model(Cfg(), "R-1", "規格"))
     assert len(got["cases"]) == 1 and got["timed_out"] is True and gaps
+    assert len(calls) == 2, "剩的時間不夠:不再重試"
 
 
 def test_第二次仲裁沒送出_不說成改判(monkeypatch):
@@ -355,3 +358,43 @@ def test_已知限制_結構漏掉的抓不到(example, code, drop):
     drop(ir)
     assert ir != example, "這個測試要真的拿掉東西"
     assert spec_struct.validate(ir, text) == []
+
+
+def test_剩的時間不夠之後_不再問下一個(review):
+    asked = []
+
+    async def verdicts(cfg, spec_text, sql, mm, profile_name=None):
+        asked.append(mm["case_id"])
+        if len(asked) == 2:
+            return spec_exec._arbiter_inconclusive("剩的時間不夠", spec_exec.NOT_JUDGED_TIME)
+        return {"who_is_wrong": "sql", "reason": "r"}
+    _, body = review(_plan(6), _fake_execute(bad=5), verdicts)
+    assert asked == ["S000", "S001"] and "時間到了 4 筆" in body
+
+
+def test_真的_execute_cases_跑完的逐筆寫進_partial(monkeypatch):
+    """卡在一個查詢上時靠它拿已經跑完的:跑的當下就要看得到,不是回來才給。"""
+    seen, partial = [], {}
+
+    class Cur:
+        description = [("c",)]
+        def execute(self, sql, params=None):
+            if sql == "SELECT 1":
+                seen.append(len(partial["case_results"]))
+        def fetchone(self): return ("16.0", "Dev")
+        def fetchall(self): return [(1,)]
+
+    class Con:
+        def cursor(self): return Cur()
+        def rollback(self): pass
+        def close(self): pass
+    fake = types.ModuleType("pymssql")
+    fake.connect = lambda **kw: Con()
+    monkeypatch.setitem(sys.modules, "pymssql", fake)
+    monkeypatch.setattr(spec_exec, "_sandbox_params",
+                        lambda: {"server": "x", "port": 1, "user": "u", "password": "p"})
+    monkeypatch.setattr(spec_exec, "_drop_stale_sandbox_dbs", lambda admin: None)
+    monkeypatch.setattr(spec_exec, "prepare_sql", lambda sql: sql)
+    out = spec_exec.execute_cases("SELECT 1", _plan(3), None, partial)
+    assert seen == [0, 1, 2] and len(out["case_results"]) == 3
+    assert spec_exec._partial_result(_plan(3), partial)["case_results"] == out["case_results"]
