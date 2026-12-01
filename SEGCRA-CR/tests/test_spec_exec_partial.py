@@ -5,6 +5,8 @@
 import asyncio
 import copy
 import json
+import os
+import subprocess
 import sys
 import time
 import types
@@ -408,3 +410,19 @@ def test_真的_execute_cases_跑完的逐筆寫進_partial(monkeypatch):
     out = spec_exec.execute_cases("SELECT 1", _plan(3), None, partial)
     assert seen == [0, 1, 2] and len(out["case_results"]) == 3
     assert spec_exec._partial_result(_plan(3), partial)["case_results"] == out["case_results"]
+
+
+@pytest.mark.parametrize("name,module,attr,default", [
+    ("SPEC_EXEC_MAX_COMBINATIONS", "spec_struct", "MAX_FULL_COMBINATIONS", 1024),
+    ("SPEC_EXEC_MAX_ARBITRATIONS", "spec_exec", "MAX_ARBITRATIONS", 5)])
+def test_兩個上限可以用環境變數調(name, module, attr, default):
+    """另開行程讀:值在匯入時決定。設錯的要停,不能安靜地用別的值。"""
+    def run(value):
+        env = {k: v for k, v in os.environ.items() if k != name}
+        if value is not None:
+            env[name] = value
+        return subprocess.run([sys.executable, "-c", f"from orchestrator import {module} as m; print(m.{attr})"],
+                              capture_output=True, text=True, env=env, cwd=spec_exec.PKG_ROOT)
+    assert run(None).stdout.split()[-1] == str(default)
+    assert run("7").stdout.split()[-1] == "7"
+    assert run("0").returncode != 0 and name in run("abc").stderr

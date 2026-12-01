@@ -31,6 +31,8 @@ import re
 from dataclasses import dataclass, field
 from decimal import ROUND_CEILING, ROUND_FLOOR, ROUND_HALF_UP, Decimal, InvalidOperation
 
+from .config import env_int
+
 # 時間窗:跟 spec_exec.WIN_START / WIN_END 同一天(tests 鎖住兩邊一致)
 DAY = dt.date(2026, 6, 1)
 START = dt.datetime(2026, 6, 1)
@@ -736,7 +738,7 @@ def _other_branches_false(gen: Gen, b: dict):
 
 # 一支分支的條件真假組合:2^條件數 不超過這個數就跑完整組合,超過改用兩兩組合(任兩個條件的四種
 # 真假搭配都至少出現一次)。沒跑的組合是覆蓋缺口(執行驗證不算通過)
-MAX_FULL_COMBINATIONS = 1024
+MAX_FULL_COMBINATIONS = env_int("SPEC_EXEC_MAX_COMBINATIONS", 1024)
 # 整份結構做組合案例最多試幾次(一次 = 抽一組指標值、合成一個案例)。用次數不用時間:同一份規格
 # 每次產生同一份測資。用完還沒做的組合列進覆蓋缺口
 MAX_COMBINATION_TRIES = 400_000

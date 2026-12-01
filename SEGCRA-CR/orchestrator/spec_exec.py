@@ -2387,7 +2387,7 @@ RESULT_BEFORE = (30, 0.05)            # 仲裁停在這裡,剩下的時間整理
 
 # 仲裁最多問幾個案例(每個案例 1~2 次模型呼叫)。一個寫錯的地方會讓很多案例一起不符,
 # 全部問完會超過時間;超過的直接記成待人工確認
-MAX_ARBITRATIONS = 5
+MAX_ARBITRATIONS = env_int("SPEC_EXEC_MAX_ARBITRATIONS", 5)
 
 
 def _stop_at(deadline: float | None, start: float, before: tuple) -> float | None:
