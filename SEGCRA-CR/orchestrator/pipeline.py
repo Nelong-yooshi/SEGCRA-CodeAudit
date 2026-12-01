@@ -59,6 +59,7 @@ from .dbt_context import PROJECT_FILE_REMOVED, PROJECT_YAML_INVALID, check_yaml_
 from .dbt_project import YAML_MODELS_NOT_LIST, YAML_SYNTAX
 from .spec_exec import SpecLookup, find_spec, run_spec_exec
 from .spec_struct import GENERATION_STRUCTURE
+from . import testdata_store
 from .tool_hub import REFUSED_OTHER_MR, REFUSED_OTHER_REF, ToolHub
 from toolbox.sqltools import LINT_INCOMPLETE_CODE, LINT_MAX_CHARS, LINT_TIMEOUT_SECONDS
 from toolbox.sqltools import run_rules, run_rules_on_template
@@ -514,6 +515,19 @@ def _exec_counts(tally: dict) -> list[str]:
     return lines
 
 
+def _testdata_line(t: dict) -> str:
+    """測資是重用的還是新生成的、完成或未完成、幾筆、幾個缺口。"""
+    made = f"{t['cases']} 筆、覆蓋缺口 {t['gaps']} 個"
+    if t["background"]:
+        return f"- 測資來源:這次還沒生完({made}),生成在背景繼續,做完會存起來給下一次用"
+    if not t["stored"]:
+        return f"- 測資來源:這次新生成({made}),沒有存起來"
+    state = ("完成" if t["status"] == testdata_store.COMPLETE
+             else f"未完成(超過生成的時間上限,連續 {t['timeouts']} 次)")
+    source = f"重用 {t['created_at']} 生成的" if t["reused"] else "這次新生成"
+    return f"- 測資來源:{source}({t['by']});{state};{made}"
+
+
 def _spec_exec_section(report: dict) -> str:
     """總結裡寫執行驗證用哪一種做法生測資、跑了幾筆。看 MR 的人拿不到伺服器上的報告檔:
     只寫在報告裡,他們看不到這次有沒有改用模型產生、有多少沒驗到。"""
@@ -524,6 +538,8 @@ def _spec_exec_section(report: dict) -> str:
     elif info.get("structure_skipped"):
         lines.append("- 測資:**模型產生**(模型直接寫出測資與預期結果)。這份規格用不了程式產生,原因:"
                      + _one_line(info["structure_skipped"]))
+    if isinstance(info.get("testdata"), dict):
+        lines.append(_testdata_line(info["testdata"]))
     if isinstance(info.get("tally"), dict):
         lines += _exec_counts(info["tally"])
     if not lines:

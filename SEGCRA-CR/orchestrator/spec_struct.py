@@ -1537,6 +1537,8 @@ class StructResult:
     gaps: list = field(default_factory=list)
     reason: str | None = None
     timed_out: bool = False
+    # 這次呼叫失敗(不是規格的問題):改用模型產生的結果不存,下次再試程式產生
+    transient: bool = False
     # 剩的時間不夠、抽結構的請求沒有送出:改用模型產生也一樣送不出去(呼叫端據此不退)
     no_time: bool = False
     # 抽結構那次呼叫的輸入沒有讀完(agent.CALL_INPUT_KINDS 的其中一種):不採用結構,也不退回、

@@ -25,6 +25,7 @@ MR 的 SQL 不只要「看起來對」,還要「跑起來對」。流程:
 """
 import asyncio
 import contextvars
+import copy
 import json
 import os
 import re
@@ -42,7 +43,7 @@ from .config import Config, PKG_ROOT, check_config_file, env_int, env_text
 from .error_text import error_label
 from .isolation import run_in_thread
 from .text_fields import as_text
-from . import spec_struct
+from . import spec_struct, testdata_store
 
 SPECS_DIR = PKG_ROOT / "specs"
 
@@ -1040,12 +1041,13 @@ async def _structure_plan(cfg: Config, spec_code: str, spec_text: str,
             continue
     user = spec_struct.build_prompt(spec_text, examples)
     meta: dict = {}
+    await _gen_gate()
     try:
         raw = await run_agent(cfg, profile, STRUCTURE_SYSTEM, user, hub=None,
                               use_tools=False, verbose=False, meta=meta)
     except Exception as e:      # noqa: BLE001 — 模型呼叫失敗:改用模型產生,原因只記類型
         return spec_struct.StructResult(reason=f"模型整理規格時呼叫失敗({error_label(e)})",
-                                        timed_out=is_timeout(e),
+                                        timed_out=is_timeout(e), transient=True,
                                         no_time=isinstance(e, LlmNoTimeLeft))
     # 輸出與輸入一起看(跟其他呼叫模型的地方同一個判斷):輸出不完整不採用,改用模型產生;
     # 輸入沒讀完是只照讀到的那部分規格整理條件,記成這一環節沒跑完,不重試(見 generate_cases)
@@ -1053,6 +1055,7 @@ async def _structure_plan(cfg: Config, spec_code: str, spec_text: str,
     if incomplete is not None:
         return spec_struct.StructResult(
             reason=f"模型整理規格時{CALL_INCOMPLETE_TEXT[incomplete]}",
+            transient=incomplete == CALL_OUTPUT_UNKNOWN,
             input_incomplete=incomplete if incomplete in CALL_INPUT_KINDS else None)
     ir = extract_json(raw)
     if not isinstance(ir, dict):
@@ -1060,6 +1063,7 @@ async def _structure_plan(cfg: Config, spec_code: str, spec_text: str,
     if ir.get("supported") is not True:
         why = "、".join(str(x) for x in (ir.get("unsupported_reasons") or []))[:300] or "沒有寫原因"
         return spec_struct.StructResult(reason=f"規格有條件格式表達不了的寫法:{why}")
+    raw_ir = copy.deepcopy(ir)
     problems = spec_struct.validate(ir, spec_text)
     if problems:
         return spec_struct.StructResult(reason="模型整理出的條件跟規格或資料表對不上:" + ";".join(problems[:5]))
@@ -1076,6 +1080,7 @@ async def _structure_plan(cfg: Config, spec_code: str, spec_text: str,
             reason=f"程式產生的 {len(bad)} 筆測資放不進資料表(案例 {'、'.join(bad[:5])})")
     if not plan["cases"]:
         return spec_struct.StructResult(reason="程式產生不出任何測資")
+    _note("ir", raw_ir)
     return spec_struct.StructResult(plan=plan, gaps=gaps)
 
 
@@ -1084,10 +1089,34 @@ async def _structure_plan(cfg: Config, spec_code: str, spec_text: str,
 _GEN_NOTE: contextvars.ContextVar = contextvars.ContextVar("spec_exec_gen_note", default=None)
 
 
-def _note_skipped(reason: str) -> None:
+def _note(key: str, value) -> None:
     note = _GEN_NOTE.get()
     if note is not None:
-        note["structure_skipped"] = reason
+        note[key] = value
+
+
+def _note_skipped(reason: str) -> None:
+    _note("structure_skipped", reason)
+
+
+def _note_best(best) -> None:
+    """目前生到的:審查等不到生成做完時拿這份先跑(見 testdata_store.obtain)。"""
+    _note("best", best)
+
+
+def _note_end(ended: str, why: str = "") -> None:
+    """怎麼結束的:done(正常結束)、timeout(時間到了)、error(被錯誤切斷、結果不可信)。
+    存不存、存成什麼狀態照這個(見 testdata_store.Job._keep);沒寫就是 done。"""
+    _note("ended", ended)
+    _note("why", why)
+
+
+async def _gen_gate() -> None:
+    """每次送模型請求之前:背景生成要先佔到名額(testdata_store.Job._gate)。放在 try 外面,沒輪到
+    要整個停下,不能當成模型呼叫失敗。"""
+    gate = (_GEN_NOTE.get() or {}).get("gate")
+    if gate is not None:
+        await gate()
 
 
 async def generate_cases(cfg: Config, spec_code: str, spec_text: str,
@@ -1120,6 +1149,8 @@ async def generate_cases(cfg: Config, spec_code: str, spec_text: str,
                      "structure_skipped": st.reason}, [f"測資生成失敗({st.reason})"], [])
         skipped = st.reason
         _note_skipped(skipped)
+        if st.transient:
+            _note("transient", True)
     plan, gaps, dropped = await _generate_cases_model(cfg, spec_code, spec_text, profile_name,
                                                       max_attempts, seed_plan)
     if skipped:
@@ -1199,6 +1230,7 @@ async def _generate_cases_model(cfg: Config, spec_code: str, spec_text: str,
         if not filling and attempt >= max_attempts:
             break           # 整份生成的次數用完了,而且目前不在補缺模式
         meta: dict = {}
+        await _gen_gate()
         try:
             raw = await run_agent(cfg, profile, system, user, hub=None,
                                   use_tools=False, verbose=False, meta=meta)
@@ -1261,6 +1293,7 @@ async def _generate_cases_model(cfg: Config, spec_code: str, spec_text: str,
             merged, n_added, merge_dropped = _merge_cases(best[0], plan)
             cleaned, gaps, merge_shape_dropped = _shape_check(merged)
             best = (cleaned, gaps, [*best[2], *merge_dropped, *merge_shape_dropped])
+            _note_best(best)
             filled_total += n_added
             if not gaps:
                 return best
@@ -1307,6 +1340,7 @@ async def _generate_cases_model(cfg: Config, spec_code: str, spec_text: str,
                 if better:
                     best = (cleaned, gaps, dropped)
                     best_repaired = repaired
+                    _note_best(best)
                 if repaired:
                     user = _malformed_prompt(spec_code, spec_text)
                     continue
@@ -1324,6 +1358,15 @@ async def _generate_cases_model(cfg: Config, spec_code: str, spec_text: str,
                 f"請重新輸出**完整覆蓋每個條件 true/false 兩向**的 JSON。\n\n"
                 f"規則 {spec_code} 規格:\n{spec_text}")
     if best is not None:
+        if best_repaired:
+            _note_end("error", "輸出的 JSON 不合法,靠修補救回來的,案例可能遺失")
+        elif input_incomplete is not None:
+            _note_end("error", f"模型{CALL_INCOMPLETE_TEXT[input_incomplete]}")
+        elif best[1] and (out_of_time or timed_out):
+            _note_end("timeout")
+            out_of_time = True
+        elif best[1] and llm_error:
+            _note_end("error", f"模型呼叫失敗({llm_error})")
         if out_of_time:
             # 生到一半時間到了:手上的案例照樣執行,但這一環節沒跑完(見 run_spec_exec)
             best = ({**best[0], "timed_out": True}, best[1], best[2])
@@ -1334,6 +1377,7 @@ async def _generate_cases_model(cfg: Config, spec_code: str, spec_text: str,
             plan_, gaps_, dropped_ = best
             return plan_, [_MALFORMED_GAP, *gaps_], dropped_
         return best
+    _note_end("timeout" if timed_out else "error")
     if truncated:
         # 這條失敗原因要講得夠具體才有用:「規則太大、輸出裝不下」跟「模型輸出
         # 亂七八糟」的修法完全不同——前者要調 max_output_tokens 或分批生成,
@@ -2705,6 +2749,19 @@ def _empty_read_misses(sql: str, plan: dict, mismatches: list[dict]) -> tuple[li
     return kept, empty
 
 
+
+def _timed_out_why(testdata) -> str:
+    """測資沒有生完的原因(寫進「沒跑完」那條)。"""
+    if testdata is None:
+        return "測資生成的模型呼叫逾時,或剩的時間不夠再送一次"
+    if testdata.info["background"]:
+        return "測資生成超過這次審查的時間上限,生成在背景繼續,做完會存起來給下一次用"
+    if testdata.info["status"] == testdata_store.INCOMPLETE:
+        return ("這份規格的測資在時間上限內生不完"
+                f"(連續 {testdata.info['timeouts']} 次撞到生成的時間上限)")
+    return "測資生成的模型呼叫逾時"
+
+
 async def run_spec_exec(cfg: Config, hub, mr: dict,
                         spec_code: str | None = None,
                         spec_text: str | None = None,
@@ -2820,12 +2877,19 @@ async def run_spec_exec(cfg: Config, hub, mr: dict,
     began = time.monotonic()
     sandbox_stop = _stop_at(deadline, began, SANDBOX_STOP_BEFORE)
     note: dict = {}
+    testdata = None
     _note_token = _GEN_NOTE.set(note)
     _t = _enter(STAGE_GENERATE)
     try:
-        with llm_deadline(_left(_stop_at(deadline, began, GENERATE_STOP_BEFORE))):
-            plan, coverage_gaps, malformed = await asyncio.wait_for(
-                generate_cases(cfg, spec_code, spec_text), timeout=_left(sandbox_stop))
+        if testdata_store.enabled():
+            # 存過就重用;沒有就生成,等到這一段的上限為止,沒好的在背景做完存起來
+            testdata = await testdata_store.obtain(cfg, spec_code, spec_text,
+                                                   _stop_at(deadline, began, GENERATE_STOP_BEFORE))
+            plan, coverage_gaps, malformed = testdata.plan, testdata.gaps, testdata.dropped
+        else:
+            with llm_deadline(_left(_stop_at(deadline, began, GENERATE_STOP_BEFORE))):
+                plan, coverage_gaps, malformed = await asyncio.wait_for(
+                    generate_cases(cfg, spec_code, spec_text), timeout=_left(sandbox_stop))
     except asyncio.TimeoutError:
         plan = {"schema_ddl": [], "conditions": [], "cases": [], "timed_out": True,
                 "call_failed": False, **note}
@@ -2835,7 +2899,10 @@ async def run_spec_exec(cfg: Config, hub, mr: dict,
         _leave(STAGE_GENERATE, _t)
     # 生成方式與結構(結構路徑時)原樣附進結果:報告看得到這次用的結構,不符時才判讀得了
     struct_info = spec_struct.plan_audit(plan)
-    prog["audit"] = {k: struct_info[k] for k in ("generation", "structure_skipped") if k in struct_info}
+    if testdata is not None:
+        struct_info["testdata"] = testdata.info
+    prog["audit"] = {k: struct_info[k] for k in ("generation", "structure_skipped", "testdata")
+                     if k in struct_info}
     if stand_ins:
         plan = _with_spec_ddl(plan, spec_text)
     dropped_cases += [{"case_id": (d.get("case") or {}).get("case_id", "?"),
@@ -2853,7 +2920,7 @@ async def run_spec_exec(cfg: Config, hub, mr: dict,
                    "規格出的測資,執行驗證就算全部通過也不能當成依規格驗過")
             title = f"[{STAGE_GENERATE_NAME}] 審查未完整(輸入沒有讀完)"
         elif plan.get("timed_out"):
-            why, title = "測資生成的模型呼叫逾時,或剩的時間不夠再送一次", None
+            why, title = _timed_out_why(testdata), None
         else:
             why = "測資生成的模型呼叫每一次都失敗(連不上、端點錯誤或拒絕請求),沒有任何輸出"
             title = f"[{STAGE_GENERATE_NAME}] 審查未完整(模型呼叫失敗)"
@@ -2875,7 +2942,7 @@ async def run_spec_exec(cfg: Config, hub, mr: dict,
     if plan.get("timed_out"):
         findings.append(_unfinished(
             path, STAGE_GENERATE_NAME,
-            f"測資生成的時間到了,只生出 {len(plan['cases'])} 筆、覆蓋不完整",
+            f"{_timed_out_why(testdata)};目前生出 {len(plan['cases'])} 筆、覆蓋不完整",
             tail="已經生出的測資照樣執行,結果在本報告內;還沒生出的部分沒有驗到。"))
 
     # 角色二:確定性執行
@@ -2951,6 +3018,7 @@ async def run_spec_exec(cfg: Config, hub, mr: dict,
     sql_faults = []
     inconclusive = []
     judged_testdata = 0
+    wrong_places: list[str] = []
     empty_reads = []
     if stand_ins:
         ex["mismatches"], empty_reads = _empty_read_misses(sql, plan, ex["mismatches"])
@@ -2986,6 +3054,7 @@ async def run_spec_exec(cfg: Config, hub, mr: dict,
         reason = verdict.get("reason", "")   # 防呆:確定結論一定帶非空 reason,這裡仍用 .get 不炸
         if who == "testdata":
             judged_testdata += 1
+            wrong_places.append(testdata_store.place(mm))
             dropped_cases.append({"case_id": mm["case_id"], "by": "arbiter",
                                   "reason": reason})
             # 被剔除的案例 = 該條件該向未經驗證 → 列入覆蓋缺口(不可據以自動放行)。
@@ -3010,6 +3079,10 @@ async def run_spec_exec(cfg: Config, hub, mr: dict,
                 f"案例 {mm['case_id']}(條件 {mm['condition_id']} {mm['direction']} 向)"
                 f"仲裁沒有結論,該向未驗證。{reason}")
     _leave(STAGE_ARBITRATE, _t)
+
+    if wrong_places and testdata is not None and testdata.info["stored"]:
+        # 判成測資錯的:那份作廢,下次重生一次;重生過的同一個地方又被判錯就不再重生
+        testdata.store.void(testdata.req, wrong_places)
 
     if inconclusive:
         # 仲裁沒有結論 = 這一環節沒跑完,不是「確定 SQL 錯」。帶 stage 欄位,
