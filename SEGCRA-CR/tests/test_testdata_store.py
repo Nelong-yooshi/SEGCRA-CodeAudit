@@ -749,3 +749,44 @@ def test_預設是開的(monkeypatch):
 def test_評測預設不重用():
     text = (spec_exec.PKG_ROOT / "eval" / "run_eval.py").read_text(encoding="utf-8")
     assert 'os.environ.setdefault("TESTDATA_REUSE", "off")' in text
+
+
+def _edit(env, change):
+    """改區塊的內容,雜湊重算(看的是雜湊以外的檢查)。"""
+    [p] = env.blocks()
+    b = json.loads(p.read_text(encoding="utf-8"))
+    change(b)
+    b["digest"] = ts._digest(b)
+    p.write_text(json.dumps(b), encoding="utf-8")
+
+
+@pytest.mark.parametrize("status", [None, "", "怪的", "missing"])
+def test_沒有狀態的當成沒有_就算雜湊對得上(env, status):
+    m = env.llm(structure=STRUCT)
+    env.get()
+    _edit(env, lambda b: b.pop("status") if status == "missing" else b.update(status=status))
+    env.get()
+    assert len(m.calls) == 2
+
+
+def test_程式產生的條件跟規格對不上_當成沒有(env):
+    """條件本身產生得出測資,但門檻不是規格寫的:讀回來要再檢查一次。"""
+    m = env.llm(structure=STRUCT)
+    env.get()
+    _edit(env, lambda b: b["ir"]["branches"][0]["conds"][0].__setitem__(2, 123457))
+    env.get()
+    assert len(m.calls) == 2
+
+
+def test_直接寫檔時目錄也只有自己讀得到(env):
+    store = ts.Store()
+    assert store._write(store.dir("X") / "a.json", {}) is True
+    assert stat.S_IMODE(env.root.stat().st_mode) == 0o700
+
+
+def test_剛寫的就超過上限_也留著(env):
+    env.llm(structure=STRUCT)
+    req = env.req()
+    ts.Store(max_bytes=1).save(req, "structure", "complete", {"ir": STRUCT}, gaps=[], cases=1,
+                               seconds=1, by="x")
+    assert len(env.blocks()) == 1
