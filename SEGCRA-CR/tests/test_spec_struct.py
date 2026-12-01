@@ -698,6 +698,31 @@ def test_所有範圍都試過才說做不出來_列出是哪幾個組合(monkey
     assert any(x < 500000 for x in lows) and any(x > 900000 for x in lows), "不成立的兩側都要試"
 
 
+def test_試過做不出來的組合列進覆蓋缺口_不算通過(monkeypatch):
+    """沒做出來、又沒證明不可能,就是沒驗到。這份結構裡有 5 個組合亂數試不出來,實際上都做得出來。"""
+    ir = copy.deepcopy(EXAMPLE_RM1)
+    ir["branches"] = [{"id": "1", "conds": [
+        ["kiosk_outbound_amt", "le", 5000], ["kiosk_outbound_cnt", "lt", 10],
+        ["inbound_amt", "between", 5000, 100000], ["io_ratio", "gt", "1.20"],
+        ["inbound_cnt", "le", 5], ["eod_balance", "between", 1000, 5000]]}]
+    plan, gaps = spec_struct.build_plan(spec_struct.norm_ir(ir), RM1_SPEC)
+    made = set(_combo(plan, 1))
+    [gap] = [g for g in gaps if "試過做不出來" in g]
+    names = gap.split(":")[1].split("、")
+    assert gap.startswith("分支 1 ") and f"{len(names)} 個:" in gap and "TTTTFF" in names
+    assert not made & set(names), "列成缺口的不能同時有案例"
+    r = _run_exec(monkeypatch, {**plan, "cases": plan["cases"][:3]}, gaps=[gap])
+    assert r["passed"] is False and gap in r["coverage_gaps"]
+
+
+def test_試過做不出來的逐支列_互相矛盾的不算(monkeypatch):
+    monkeypatch.setattr(spec_struct.Gen, "make_counted", lambda self, want, tries: (None, tries))
+    ir = _two_on_total(("ge", 500000), ("le", 900000))
+    g, _, _ = spec_struct.generate(ir, 1)
+    [gap] = [x for x in g.unrun if "試過做不出來" in x]
+    assert gap.endswith("2 個:TF、FT"), "FF 是互相矛盾,不列"
+
+
 def test_要負數才成立的組合是沒跑_不說成矛盾():
     """產生器不產生負數;餘額實際上可以是負的,「餘額 >= 0 不成立」不是不可能。"""
     ir = copy.deepcopy(EXAMPLE_RM1)

@@ -795,8 +795,8 @@ def _combination_options(g: Gen, conds, bits) -> list[dict]:
 
 def _combination_cases(g: Gen, cases: list) -> list[str]:
     """每支分支的條件真假組合(不只一次改一個條件)。回傳給報告看的說明;沒跑的組合放進 g.unrun
-    (覆蓋缺口)。做不出來的不算缺口,列出是哪幾個組合,分兩種寫:條件互相矛盾的,與所有不成立的
-    範圍都試過、沒有試出來的。"""
+    (覆蓋缺口)。做不出來的列出是哪幾個組合,分兩種:條件互相矛盾的(用範圍算出來確定不可能)不算
+    缺口;所有不成立的範圍都試過、沒有試出來的不代表不可能,跟沒跑一樣是覆蓋缺口。"""
     import itertools
     notes = []
     left = MAX_COMBINATION_TRIES
@@ -847,6 +847,9 @@ def _combination_cases(g: Gen, cases: list) -> list[str]:
         if skipped:
             g.unrun.append(f"分支 {b['id']} 的條件組合沒有跑完:{k} 個條件全部 {full} 個組合,"
                            f"跑了 {full - skipped} 個,沒跑 {skipped} 個")
+        if failed:
+            g.unrun.append(f"分支 {b['id']} 的條件組合試過做不出來(沒有證明不可能,等於沒驗到)"
+                           f" {len(failed)} 個:{'、'.join(failed)}")
     return notes
 
 
