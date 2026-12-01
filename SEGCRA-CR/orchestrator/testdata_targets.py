@@ -9,12 +9,10 @@
 """
 from __future__ import annotations
 
-import re
 from dataclasses import dataclass
 
 from . import dbt_context, pipeline, spec_index
 
-_REF = re.compile(r"\bref\(\s*(?:['\"][^'\"]*['\"]\s*,\s*)?['\"]([^'\"]+)['\"]")
 
 
 @dataclass(frozen=True)
@@ -32,7 +30,7 @@ def _final_models(project, index, number: str) -> list[str]:
         path = f"{index.prefix}/{rel}" if index.prefix else rel
         if rel.endswith(".sql") and spec_index.project_of(path, index)[0] == number:
             mine[rel] = text
-    used = {name for text in mine.values() for name in _REF.findall(text)}
+    used = {name for text in mine.values() for name in pipeline._REF_NAME.findall(text)}
     return sorted(rel for rel in mine if rel.rsplit("/", 1)[-1][:-len(".sql")] not in used)
 
 

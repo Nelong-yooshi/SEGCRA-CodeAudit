@@ -1507,9 +1507,35 @@ def test_只改共用設定_受影響的_model_對到兩份規格_兩份都附�
     titles = [f["title"] for f in report["findings"]]
     assert "[執行驗證] dbt model 沒有展開" in titles
     assert "無規格可驗,無法執行驗證" not in titles
-    assert report["_spec_exec"]["spec_code"] == "R-201"
+    # 每份規格各自驗:各拿自己受影響的 model
+    assert sorted(s["spec_code"] for s in report["_spec_exec"]["specs"]) == ["R-201", "R-305"]
+    assert report["_spec_exec"]["passed"] is False
     assert report["decision"] != "auto_approved"
 
+
+def test_MR改到兩個project_每份規格各自驗自己的檔案(review, monkeypatch):
+    """整條 review_mr:P01 對到 R-201,P05 對到另一份;各自送自己的 SQL 進執行驗證,總結逐份寫。"""
+    (spec_exec.SPECS_DIR / "OTHER.md").write_text(
+        "# OTHER 規格\n\n" + _basic("P05", "OTHER") + "金額達 5 通報。\n", encoding="utf-8")
+    ran = []
+
+    async def run(cfg, hub, mr, code, text, **kw):
+        ran.append((code, [f["path"] for f in mr["files"]], mr["files"][-1]["full_content"]))
+        return {"passed": code != "OTHER", "spec_code": code, "findings": [], "conditions": [],
+                "coverage_gaps": [], "case_results": [], "dropped_cases": [],
+                "executed_file": mr["files"][-1]["path"],
+                "tally": spec_exec._tally({"cases": [1]}, [{"ok": code != "OTHER"}])}
+    monkeypatch.setattr(pipeline, "run_spec_exec", run)
+    head = _in_project(_project(PLAIN_SQL))
+    programs = {"models/P01/x.sql": PLAIN_SQL, "models/P05/y.sql": PLAIN_SQL + " "}
+    head.update(programs)
+    report, _ = review([{"path": p, "diff": FRAGMENT, "full_content": body} for p, body in programs.items()],
+                       _Loader(head))
+    assert sorted(ran) == [("OTHER", ["models/P05/y.sql"], PLAIN_SQL + " "),
+                           ("R-201", ["models/P01/x.sql"], PLAIN_SQL)]
+    assert report["_spec_exec"]["passed"] is False, "有一份不過就不算通過"
+    text = pipeline._spec_exec_section(report)
+    assert "規格 R-201:通過" in text and "規格 OTHER:**沒有通過**" in text and text.count("測資共 1 筆") == 2
 
 
 def test_受影響的_model_的規格整理失敗時_審查照出並記下未完整(review, monkeypatch):
