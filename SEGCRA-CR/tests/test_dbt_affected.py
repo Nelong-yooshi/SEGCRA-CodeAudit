@@ -1538,6 +1538,27 @@ def test_MR改到兩個project_每份規格各自驗自己的檔案(review, monk
     assert "規格 R-201:通過" in text and "規格 OTHER:**沒有通過**" in text and text.count("測資共 1 筆") == 2
 
 
+@pytest.mark.parametrize("all_run", [True, False])
+def test_每份都執行過的樣板_不再說dbt的變更沒有執行(review, monkeypatch, all_run):
+    (spec_exec.SPECS_DIR / "OTHER.md").write_text(
+        "# OTHER 規格\n\n" + _basic("P05", "OTHER") + "金額達 5 通報。\n", encoding="utf-8")
+
+    async def run(cfg, hub, mr, code, text, **kw):
+        return {"passed": True, "spec_code": code, "findings": [], "conditions": [], "coverage_gaps": [],
+                "case_results": [], "dropped_cases": [],
+                "executed_file": mr["files"][-1]["path"] if all_run or code != "OTHER" else None}
+    monkeypatch.setattr(pipeline, "run_spec_exec", run)
+    head = _in_project(_project(PLAIN_SQL))
+    programs = {p: "{{ config(materialized='table') }}\n" + PLAIN_SQL
+                for p in ("models/P01/x.sql", "models/P05/y.sql")}
+    head.update(programs)
+    report, _ = review([{"path": p, "diff": FRAGMENT, "full_content": body} for p, body in programs.items()],
+                       _Loader(head))
+    assert report["_spec_exec"]["passed"] is True
+    said = pipeline._DBT_UNEXECUTED_TITLE in [f["title"] for f in report["findings"]]
+    assert said is (not all_run)
+
+
 def test_受影響的_model_的規格整理失敗時_審查照出並記下未完整(review, monkeypatch):
     """當成沒有對到規格(執行驗證照「無規格可驗」處理),並記下這個環節沒完成。"""
     async def find(hub, mr, *, by_path=False):
