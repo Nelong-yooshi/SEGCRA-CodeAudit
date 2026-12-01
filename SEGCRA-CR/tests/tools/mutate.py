@@ -5103,10 +5103,9 @@ MUTANTS.update({
         "                if True:"),
     "測資:不留覆蓋最多的一版(只認最後一次)": (S,
         "                if better:\n"
-        "                    best = (cleaned, gaps, dropped)\n"
-        "                    best_repaired = repaired",
-        "                best = (cleaned, gaps, dropped)\n"
-        "                best_repaired = repaired"),
+        "                    best = (cleaned, gaps, dropped)\n",
+        "                if True:\n"
+        "                    best = (cleaned, gaps, dropped)\n"),
     # review 第 4 點:缺口是對照模型自己拆的條件算的,拆得少的 0 缺口版本不能
     # 勝過拆得齊、只缺一點的版本;重試 prompt 不帶缺口,固定 seed 下等於白跑。
     "測資:0 缺口就提前結束,不看條件數有沒有變少": (S,

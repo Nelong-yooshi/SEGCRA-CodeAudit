@@ -3981,6 +3981,7 @@ def _without_files(mr: dict, paths: set) -> dict:
                             if not (isinstance(f, dict) and f.get("path") in paths)]}
 
 
+@_isolated_stage("對到好幾份規格的說明")
 def _enforce_unit_records(report: dict, records) -> dict:
     """對到好幾份規格時,各份的說明(用了哪些表定義、上游怎麼推的、有沒有展開)併成各一條。"""
     tables = {"tables": [t for r, _, _ in records if r for t in r.get("tables", [])],

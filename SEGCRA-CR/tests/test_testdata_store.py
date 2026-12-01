@@ -790,3 +790,13 @@ def test_剛寫的就超過上限_也留著(env):
     ts.Store(max_bytes=1).save(req, "structure", "complete", {"ir": STRUCT}, gaps=[], cases=1,
                                seconds=1, by="x")
     assert len(env.blocks()) == 1
+
+
+def test_審查的工作遇到未完成的_不再生一次(env):
+    """等別的行程生的時候,拿到的可能是未完成的:審查照用,不另外再生。"""
+    env.llm(cases=_hits_limit())
+    _pregenerate(env)
+    m = env.llm(structure=STRUCT)
+    job = ts.job_for(env.cfg, env.req(), R140, ts.Store())
+    assert job.done.wait(10)
+    assert m.calls == [] and job.reused and env.read()["status"] == "incomplete"
