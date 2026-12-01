@@ -1,6 +1,6 @@
 """測資生成的結構路徑:模型只把規格填成結構,資料與預期值全部由程式產生。
 
-為什麼(實驗與數字見審查判例雛形的那次 review):原本的做法是模型讀規格、逐筆寫出測資與預期值。
+為什麼(實驗與數字見審查判例雛形的那次 review):模型產生是模型讀規格、逐筆寫出測資與預期值。
 大規則一次生不完(RETAIL_M1_EVAL 約 70 分鐘、覆蓋不完整),剩下的錯幾乎都是模型自己算錯
 數字。改成模型只做一件事——判斷規格放不放得進結構、放得進就填一份結構——資料由這裡的
 產生器窮舉(條件真假、門檻邊界、每條排除條件、清單裡每個代碼、NULL 語意、時間窗外與兩端…),
@@ -18,7 +18,7 @@
 每次產生同一份測資;找不到能讓結果翻轉的要素列成覆蓋缺口。
 
 結構表達不了的規格(join 其他表、從別的表算出來的欄位、逐筆輸出、跨多日累計、排名…)由模型
-標 `supported: false`,呼叫端退回原本的做法(見 spec_exec.generate_cases)。
+標 `supported: false`,呼叫端改用模型產生(見 spec_exec.generate_cases)。
 """
 from __future__ import annotations
 
@@ -1207,7 +1207,7 @@ def _number_in_text(value: Decimal, text: str) -> bool:
 def validate(j, spec_text: str) -> list[str]:
     """結構能不能用:回傳問題清單(空的 = 可以用)。只做確定性的檢查,不呼叫模型。"""
     if not isinstance(j, dict):
-        return ["結構不是 JSON 物件"]
+        return ["不是 JSON 物件"]
     p: list[str] = []
     for k in ("ddl", "table", "cols", "window", "classes", "metrics", "branches"):
         if k not in j:
@@ -1311,10 +1311,10 @@ def consistency(j: dict, spec_text: str) -> list[str]:
             numbers += [D(x) for x in c[2:]]
     for v in sorted(set(numbers)):
         if not _number_in_text(v, text):
-            p.append(f"結構裡的數字 {v} 在規格原文找不到")
+            p.append(f"條件裡的數字 {v} 在規格原文找不到")
     for code in sorted(set(codes)):
         if code not in text:
-            p.append(f"結構裡的值 {code!r} 在規格原文找不到")
+            p.append(f"條件裡的值 {code!r} 在規格原文找不到")
     return p
 
 
@@ -1407,7 +1407,7 @@ def build_plan(ir: dict, spec_text: str) -> tuple[dict, list[str]]:
             "generation": GENERATION_STRUCTURE, "structure": describe(ir),
             # 條件真假組合跑了哪些、做不出來的是哪幾個
             "combinations": list(g.notes)}
-    gaps = [f"結構路徑找不到能讓結果翻轉的案例:{m}" for m in missed] + list(g.unrun)
+    gaps = [f"程式產生找不到能讓結果翻轉的案例:{m}" for m in missed] + list(g.unrun)
     plan["structure_gaps"] = list(gaps)      # 凍結之後讀回來,缺口不能不見(見 _shape_check_structure)
     return plan, gaps
 
@@ -1535,7 +1535,7 @@ class StructResult:
     gaps: list = field(default_factory=list)
     reason: str | None = None
     timed_out: bool = False
-    # 剩的時間不夠、抽結構的請求沒有送出:退回原本的做法也一樣送不出去(呼叫端據此不退)
+    # 剩的時間不夠、抽結構的請求沒有送出:改用模型產生也一樣送不出去(呼叫端據此不退)
     no_time: bool = False
     # 抽結構那次呼叫的輸入沒有讀完(agent.CALL_INPUT_KINDS 的其中一種):不採用結構,也不退回、
     # 不重試,呼叫端記成測資生成沒跑完

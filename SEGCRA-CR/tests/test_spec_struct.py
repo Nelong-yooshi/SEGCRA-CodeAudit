@@ -36,7 +36,7 @@ def test_手寫的兩份範例對真的規格檢查得過(ir, spec):
 
 
 def test_不是物件或缺欄位時說出缺什麼():
-    assert spec_struct.validate([], R140_SPEC) == ["結構不是 JSON 物件"]
+    assert spec_struct.validate([], R140_SPEC) == ["不是 JSON 物件"]
     j = _r140()
     del j["branches"], j["window"]
     assert set(spec_struct.validate(j, R140_SPEC)) == {"缺少 window", "缺少 branches"}
@@ -68,13 +68,13 @@ def test_結構對不上資料表定義時說出哪裡不對(change, needle):
 def test_門檻數字不在規格原文時抓得到_抄錯數字():
     j = _r140()
     j["branches"][0]["conds"][0] = ["total", "ge", 500001]
-    assert spec_struct.validate(j, R140_SPEC) == ["結構裡的數字 500001 在規格原文找不到"]
+    assert spec_struct.validate(j, R140_SPEC) == ["條件裡的數字 500001 在規格原文找不到"]
 
 
 def test_代碼不在規格原文時抓得到_多抽或抄錯代碼():
     j = _r140()
     j["classes"]["cashin"][0] = ["op_code", "in", ["OP01", "OP02", "OP99"]]
-    assert spec_struct.validate(j, R140_SPEC) == ["結構裡的值 'OP99' 在規格原文找不到"]
+    assert spec_struct.validate(j, R140_SPEC) == ["條件裡的值 'OP99' 在規格原文找不到"]
 
 
 @pytest.mark.parametrize("value,text,found", [
@@ -180,7 +180,7 @@ def test_測資計畫的形狀(ir, spec):
     assert {c["direction"] for c in plan["cases"]} == {"true", "false"}, "兩個方向都要有"
     assert all(c["expect_flagged"] == (c["direction"] == "true") for c in plan["cases"])
     assert [c["id"] for c in plan["conditions"]] == [f"B{b['id']}" for b in ir["branches"]]
-    assert all(g.startswith("結構路徑找不到能讓結果翻轉的案例") for g in gaps) and plan["structure_gaps"] == gaps
+    assert all(g.startswith("程式產生找不到能讓結果翻轉的案例") for g in gaps) and plan["structure_gaps"] == gaps
 
 
 @pytest.mark.parametrize("ir,spec", [(EXAMPLE_R140, R140_SPEC), (EXAMPLE_RM1, RM1_SPEC)],
@@ -255,7 +255,7 @@ def _model(replies, *, finish="stop", boom=None, read="complete"):
     return run
 
 
-# 原本的做法(模型逐筆寫測資)第一次就給一份合法、兩向都有的計畫
+# 模型產生(模型逐筆寫測資)第一次就給一份合法、兩向都有的計畫
 _MODEL_PLAN = {"schema_ddl": ["CREATE TABLE t (id INT)"],
                "conditions": [{"id": "C1", "desc": "x"}],
                "cases": [{"case_id": "C1-T", "condition_id": "C1", "direction": "true",
@@ -279,11 +279,11 @@ def test_結構放得進時只呼叫模型一次_用程式產生的測資(monkey
 
 @pytest.mark.parametrize("reply,needle", [
     ({**EXAMPLE_R140, "supported": False, "unsupported_reasons": ["要 join 帳戶主檔"]},
-     "規格放不進結構:要 join 帳戶主檔"),
-    ({**EXAMPLE_R140, "table": "nope"}, "結構不能用"),
-    ("這不是 JSON", "抽結構的模型輸出不是 JSON 物件"),
+     "規格有條件格式表達不了的寫法:要 join 帳戶主檔"),
+    ({**EXAMPLE_R140, "table": "nope"}, "模型整理出的條件跟規格或資料表對不上"),
+    ("這不是 JSON", "模型整理出的條件格式不對"),
 ], ids=["放不進", "結構不能用", "不是JSON"])
-def test_結構路徑走不通時退回原本的做法並寫明原因(monkeypatch, reply, needle):
+def test_結構路徑走不通時改用模型產生並寫明原因(monkeypatch, reply, needle):
     run = _model([reply, _MODEL_PLAN])
     plan, _, _ = _gen(monkeypatch, run)
     assert len(run.calls) == 2 and run.calls[0] == spec_exec.STRUCTURE_SYSTEM
@@ -312,7 +312,7 @@ def test_抽結構的輸入沒讀完_不退回不重試_記成測資生成沒跑
     assert r["passed"] is False and r["structure_skipped"]
 
 
-def test_抽結構的輸出被截斷時退回原本的做法(monkeypatch):
+def test_抽結構的輸出被截斷時改用模型產生(monkeypatch):
     calls = []
 
     async def run(cfg, profile, system, user, hub=None, meta=None, **kw):
@@ -324,24 +324,24 @@ def test_抽結構的輸出被截斷時退回原本的做法(monkeypatch):
     assert len(calls) == 2 and "generation" not in plan and "切斷" in plan["structure_skipped"]
 
 
-def test_抽結構的模型呼叫失敗時退回_原因只寫類型(monkeypatch):
+def test_模型整理規格時呼叫失敗時退回_原因只寫類型(monkeypatch):
     run = _model([_MODEL_PLAN], boom=RuntimeError("http://10.0.0.1:11434 秘密"))
     plan, _, _ = _gen(monkeypatch, run)
-    assert plan["structure_skipped"].startswith("抽結構的模型呼叫失敗")
+    assert plan["structure_skipped"].startswith("模型整理規格時呼叫失敗")
     assert "10.0.0.1" not in plan["structure_skipped"]
 
 
-def test_抽結構時剩的時間不夠_不退回原本的做法_記成沒跑完(monkeypatch):
+def test_抽結構時剩的時間不夠_不改用模型產生_記成沒跑完(monkeypatch):
     """沒有送出的請求,退回去也一樣送不出去,只會再撞一次。"""
     from orchestrator import agent
     run = _model([_MODEL_PLAN], boom=agent.LlmNoTimeLeft("x"))
     plan, gaps, _ = _gen(monkeypatch, run)
     assert run.calls == [spec_exec.STRUCTURE_SYSTEM], "時間不夠就不再呼叫模型"
     assert plan["timed_out"] is True and plan["cases"] == []
-    assert plan["structure_skipped"].startswith("抽結構的模型呼叫失敗")
+    assert plan["structure_skipped"].startswith("模型整理規格時呼叫失敗")
 
 
-def test_抽結構的請求逾時但時間還夠_照樣退回原本的做法(monkeypatch):
+def test_抽結構的請求逾時但時間還夠_照樣改用模型產生(monkeypatch):
     import httpx
     import openai
     run = _model([_MODEL_PLAN], boom=openai.APITimeoutError(request=httpx.Request("POST", "http://x")))
@@ -355,7 +355,7 @@ def test_產生器出錯時退回_不讓執行驗證中斷(monkeypatch):
     monkeypatch.setattr(spec_struct, "build_plan", boom)
     run = _model([EXAMPLE_R140, _MODEL_PLAN])
     plan, _, _ = _gen(monkeypatch, run)
-    assert plan["structure_skipped"] == "照結構產生測資時出錯(ZeroDivisionError)"
+    assert plan["structure_skipped"] == "程式產生測資時出錯(ZeroDivisionError)"
 
 
 def test_接著上次的缺口補時不走結構路徑(monkeypatch):
@@ -478,9 +478,9 @@ def test_執行驗證的結果附上這次用的結構(monkeypatch):
     assert r["generation"] == spec_struct.GENERATION_STRUCTURE and r["structure"] == plan["structure"]
 
 
-def test_退回原本的做法時附上原因(monkeypatch):
-    r = _run_exec(monkeypatch, {**_MODEL_PLAN, "structure_skipped": "規格放不進結構:要 join"})
-    assert r["structure_skipped"] == "規格放不進結構:要 join" and "generation" not in r
+def test_改用模型產生時附上原因(monkeypatch):
+    r = _run_exec(monkeypatch, {**_MODEL_PLAN, "structure_skipped": "規格有條件格式表達不了的寫法:要 join"})
+    assert r["structure_skipped"] == "規格有條件格式表達不了的寫法:要 join" and "generation" not in r
 
 
 def test_結構路徑不符時標出對應的結構條目(monkeypatch):
@@ -488,7 +488,7 @@ def test_結構路徑不符時標出對應的結構條目(monkeypatch):
     edge = next(c for c in plan["cases"] if c["note"].startswith("total=500000"))
     r = _run_exec(monkeypatch, plan, mismatch_ids={edge["case_id"]})
     [f] = [f for f in r["findings"] if f["title"] == "執行驗證失敗:實作與規格行為不符"]
-    assert "對應結構:" in f["detail"] and "分支 1:total ≥ 500000" in f["detail"]
+    assert "對應的條件:" in f["detail"] and "分支 1:total ≥ 500000" in f["detail"]
 
 
 # ─────────────────── 7. 評測:凍結的結構測資讀得回來(#56 第 7 項) ───────────────────

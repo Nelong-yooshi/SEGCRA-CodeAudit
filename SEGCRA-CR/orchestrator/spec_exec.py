@@ -530,7 +530,7 @@ def _shape_check_structure(plan: dict, ddl: list) -> tuple[dict, list[str], list
         ok = (isinstance(c, dict) and isinstance(c.get("case_id"), str) and c["case_id"]
               and isinstance(c.get("expect_flagged"), bool) and isinstance(c.get("rows"), list)
               and all(isinstance(r, list) and r for r in c["rows"]))
-        why = "形狀不合法(結構路徑的案例要有 case_id、expect_flagged 與 rows)" if not ok else \
+        why = "形狀不合法(程式產生的案例要有 case_id、expect_flagged 與 rows)" if not ok else \
             _rows_fit_ddl(c["rows"], cols_by_table)
         if why:
             dropped.append({"case": c, "reason": why if not ok else f"資料與表定義不符({why})"})
@@ -541,7 +541,7 @@ def _shape_check_structure(plan: dict, ddl: list) -> tuple[dict, list[str], list
     if not ddl:
         gaps.append("無合法 schema_ddl")
     if not cases:
-        gaps.append("結構路徑的計畫沒有可用的案例")
+        gaps.append("程式產生的計畫沒有可用的案例")
     conds = [c for c in plan.get("conditions") or [] if isinstance(c, dict) and c.get("id")]
     out = {"schema_ddl": ddl, "conditions": conds, "cases": cases,
            "generation": spec_struct.GENERATION_STRUCTURE}
@@ -1030,7 +1030,7 @@ async def _structure_plan(cfg: Config, spec_code: str, spec_text: str,
     """結構路徑:模型只把規格填成結構(呼叫一次),資料與預期值由 spec_struct 產生。
 
     走不了時回 plan=None 與原因(規格放不進結構、模型輸出不是合法的結構、結構跟規格原文
-    對不上、模型呼叫失敗),由 generate_cases 改用原本的做法。範例用 specs/ 裡的 R-140 與
+    對不上、模型呼叫失敗),由 generate_cases 改用模型產生。範例用 specs/ 裡的 R-140 與
     RETAIL_M1_EVAL(讀不到就少一個範例,不影響這次)。"""
     examples = {}
     for code, _ in spec_struct.EXAMPLES:
@@ -1043,43 +1043,43 @@ async def _structure_plan(cfg: Config, spec_code: str, spec_text: str,
     try:
         raw = await run_agent(cfg, profile, STRUCTURE_SYSTEM, user, hub=None,
                               use_tools=False, verbose=False, meta=meta)
-    except Exception as e:      # noqa: BLE001 — 模型呼叫失敗:改用原本的做法,原因只記類型
-        return spec_struct.StructResult(reason=f"抽結構的模型呼叫失敗({error_label(e)})",
+    except Exception as e:      # noqa: BLE001 — 模型呼叫失敗:改用模型產生,原因只記類型
+        return spec_struct.StructResult(reason=f"模型整理規格時呼叫失敗({error_label(e)})",
                                         timed_out=is_timeout(e),
                                         no_time=isinstance(e, LlmNoTimeLeft))
-    # 輸出與輸入一起看(跟其他呼叫模型的地方同一個判斷):輸出不完整不採用,退回原本的做法;
+    # 輸出與輸入一起看(跟其他呼叫模型的地方同一個判斷):輸出不完整不採用,改用模型產生;
     # 輸入沒讀完是只照讀到的那部分規格整理條件,記成這一環節沒跑完,不重試(見 generate_cases)
     incomplete = call_incomplete(meta, profile)
     if incomplete is not None:
         return spec_struct.StructResult(
-            reason=f"抽結構的模型{CALL_INCOMPLETE_TEXT[incomplete]}",
+            reason=f"模型整理規格時{CALL_INCOMPLETE_TEXT[incomplete]}",
             input_incomplete=incomplete if incomplete in CALL_INPUT_KINDS else None)
     ir = extract_json(raw)
     if not isinstance(ir, dict):
-        return spec_struct.StructResult(reason="抽結構的模型輸出不是 JSON 物件")
+        return spec_struct.StructResult(reason="模型整理出的條件格式不對")
     if ir.get("supported") is not True:
         why = "、".join(str(x) for x in (ir.get("unsupported_reasons") or []))[:300] or "沒有寫原因"
-        return spec_struct.StructResult(reason=f"規格放不進結構:{why}")
+        return spec_struct.StructResult(reason=f"規格有條件格式表達不了的寫法:{why}")
     problems = spec_struct.validate(ir, spec_text)
     if problems:
-        return spec_struct.StructResult(reason="結構不能用:" + ";".join(problems[:5]))
+        return spec_struct.StructResult(reason="模型整理出的條件跟規格或資料表對不上:" + ";".join(problems[:5]))
     try:
         # 產生器是同步的計算,大規格要好幾秒:放背景執行緒,外層的時間上限才插得進來
         plan, gaps = await run_in_thread(spec_struct.build_plan, spec_struct.norm_ir(ir), spec_text,
                                          name="spec-struct-build")
     except Exception as e:      # noqa: BLE001 — 產生器自己出錯:不讓整段執行驗證中斷
-        return spec_struct.StructResult(reason=f"照結構產生測資時出錯({type(e).__name__})")
+        return spec_struct.StructResult(reason=f"程式產生測資時出錯({type(e).__name__})")
     cols_by_table = _ddl_columns(plan["schema_ddl"])
     bad = [c["case_id"] for c in plan["cases"] if _rows_fit_ddl(c["rows"], cols_by_table)]
     if bad:
         return spec_struct.StructResult(
-            reason=f"照結構產生的 {len(bad)} 個案例不合資料表定義(案例 {'、'.join(bad[:5])})")
+            reason=f"程式產生的 {len(bad)} 筆測資放不進資料表(案例 {'、'.join(bad[:5])})")
     if not plan["cases"]:
-        return spec_struct.StructResult(reason="照結構產生不出任何案例")
+        return spec_struct.StructResult(reason="程式產生不出任何測資")
     return spec_struct.StructResult(plan=plan, gaps=gaps)
 
 
-# run_spec_exec 放進來的 dict:測資生成中途被時間上限中止時,計畫還沒有回來,改用原本做法的原因
+# run_spec_exec 放進來的 dict:測資生成中途被時間上限中止時,計畫還沒有回來,改用模型產生的原因
 # 要從這裡看得到。放 ContextVar 而不是加參數:測試與 eval 常把 generate_cases 換成替身
 _GEN_NOTE: contextvars.ContextVar = contextvars.ContextVar("spec_exec_gen_note", default=None)
 
@@ -1098,9 +1098,9 @@ async def generate_cases(cfg: Config, spec_code: str, spec_text: str,
     """角色一:測資計畫,回傳 (plan, gaps, dropped)。
 
     **先走結構路徑**(見 _structure_plan 與 spec_struct):模型只抽結構,資料與預期值由
-    程式產生。走不了時(規格放不進結構、結構不能用、模型呼叫失敗)改用原本的做法
+    程式產生。走不了時(規格放不進結構、結構不能用、模型呼叫失敗)改用模型產生
     (_generate_cases_model:模型逐筆寫測資),並在計畫上記下 `structure_skipped` 寫明原因。
-    `seed_plan` 給定時(接著上一次的缺口補)只用原本的做法:那是原本做法的補缺。"""
+    `seed_plan` 給定時(接著上一次的缺口補)只用模型產生:那是模型產生的補缺。"""
     profile = cfg.role_profile("testgen") if profile_name is None else cfg.profile(profile_name)
     skipped = None
     if seed_plan is None:
@@ -1108,13 +1108,13 @@ async def generate_cases(cfg: Config, spec_code: str, spec_text: str,
         if st.plan is not None:
             return st.plan, st.gaps, []
         if st.no_time:
-            # 剩的時間不夠、沒有送出:退回原本的做法也一樣送不出去。記成這一環節沒跑完
+            # 剩的時間不夠、沒有送出:改用模型產生也一樣送不出去。記成這一環節沒跑完
             # (run_spec_exec 據 timed_out 補帶 stage 的 finding),不退。請求逾時(時間還夠)
-            # 照樣退回原本的做法,由它的重試處理。
+            # 照樣改用模型產生,由它的重試處理。
             return ({"schema_ddl": [], "conditions": [], "cases": [], "timed_out": True,
                      "call_failed": False, "structure_skipped": st.reason}, [st.reason], [])
         if st.input_incomplete:
-            # 跟原本的做法一樣:再送一次規格也一樣讀不完,不重試、不退回,記成這一環節沒跑完
+            # 跟模型產生一樣:再送一次規格也一樣讀不完,不重試、不退回,記成這一環節沒跑完
             return ({"schema_ddl": [], "conditions": [], "cases": [], "timed_out": False,
                      "call_failed": False, "input_incomplete": st.input_incomplete,
                      "structure_skipped": st.reason}, [f"測資生成失敗({st.reason})"], [])
@@ -1132,7 +1132,7 @@ async def _generate_cases_model(cfg: Config, spec_code: str, spec_text: str,
                          max_attempts: int = 3,
                          seed_plan: dict | None = None,
                          ) -> tuple[dict, list[str], list[dict]]:
-    """原本的做法:LLM 依 spec 逐筆生成測資計畫,回傳 (plan, gaps, dropped)。
+    """模型產生:LLM 依 spec 逐筆生成測資計畫,回傳 (plan, gaps, dropped)。
 
     只要有合法案例就接受、不管 coverage_gaps 是否為空,曾經是這裡的行為——
     但單次 LLM 取樣的覆蓋度本身會飄(同一份規格、同一個 prompt,不同次呼叫
@@ -3034,7 +3034,7 @@ async def run_spec_exec(cfg: Config, hub, mr: dict,
         def _related(f):
             # 結構路徑:附上這個案例對應的結構條目(結構讀錯還是 SQL 寫錯,看的人才分得出)
             lines = spec_struct.related_lines(struct_info.get("structure"), f.get("note", ""))
-            return f"(對應結構:{';'.join(lines)})" if lines else ""
+            return f"(對應的條件:{';'.join(lines)})" if lines else ""
         detail = ";".join(
             f"案例 {f['case_id']}({f.get('note','')}):預期"
             f"{'命中' if f['expect_flagged'] else '不命中'}、實際"
@@ -3064,11 +3064,15 @@ async def run_spec_exec(cfg: Config, hub, mr: dict,
 
     effective = [r for r in ex["case_results"] if not r.get("dropped")]
     if passed:
+        by_program = struct_info.get("generation") == spec_struct.GENERATION_STRUCTURE
+        made = (f"測資由程式照規格 {spec_code} 整理出的條件產生" if by_program
+                else f"測資由模型依規格 {spec_code} 產生")
+        who = "條件是模型整理的" if by_program else "測資與驗證出自模型"
         findings.append(_finding(path, "info",
                                  f"執行驗證:{len(effective)} 個生成測試案例皆符合預期",
-                                 f"測資由模型依規格 {spec_code} 產生,涵蓋每個條件成立與不成立"
+                                 f"{made},涵蓋每個條件成立與不成立"
                                  f"兩種情況,以及門檻邊界值;再於沙盒實際編譯執行。"
-                                 f"執行本身是確定性的,但測資與驗證出自模型,AI 可能有幻覺。"))
+                                 f"執行本身是確定性的,但{who},AI 可能有幻覺。"))
     kinds = [c["why_kind"] for c in inconclusive]
     over_limit, no_time = kinds.count(NOT_JUDGED_LIMIT), kinds.count(NOT_JUDGED_TIME)
     tally = _tally(plan, ex["case_results"], dropped=dropped_cases,

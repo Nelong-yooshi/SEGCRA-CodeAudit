@@ -154,14 +154,24 @@ def test_全部沒問題時筆數照寫而且通過(review):
     report, body = review(_plan(4), _fake_execute())
     assert "測資共 4 筆:跑了 4 筆,通過 4 筆,結果跟預期不同 0 筆,沒跑到 0 筆" in body
     assert report["_spec_exec"]["passed"] is True
+    [f] = [f for f in report["findings"] if "皆符合預期" in f["title"]]
+    assert "測資由程式照規格" in f["detail"] and "測資由模型" not in f["detail"]
 
 
-def test_測資生成到一半時間到_寫出改用原本做法的原因(review):
+def test_模型產生的通過時說明維持原句(review):
+    plan = _plan(2)
+    plan.pop("generation")
+    report, _ = review(plan, _execute_as_expected)
+    [f] = [f for f in report["findings"] if "皆符合預期" in f["title"]]
+    assert "測資由模型依規格" in f["detail"] and "測資與驗證出自模型" in f["detail"]
+
+
+def test_測資生成到一半時間到_寫出改用模型產生的原因(review):
     async def hangs(cfg, code, text, profile_name=None):
-        spec_exec._note_skipped("規格放不進結構:要看近 30 天")
+        spec_exec._note_skipped("規格有條件格式表達不了的寫法:要看近 30 天")
         await asyncio.sleep(LIMIT + 3)
     report, body = review(generate=hangs)
-    assert "改用原本的做法(模型逐筆寫測資)" in body and "要看近 30 天" in body
+    assert "這份規格用不了程式產生" in body and "要看近 30 天" in body
     assert "測資共 0 筆" in body
     _not_passed(report, spec_exec.STAGE_GENERATE_NAME)
 
@@ -173,7 +183,7 @@ def test_測資只生到一半_生出來的照樣跑(review):
     assert ci_gate.exit_code(report) == ci_gate.EXIT_INCOMPLETE
 
 
-def test_原本的做法生到一半時間到_留下已經生出的案例(monkeypatch):
+def test_模型產生生到一半時間到_留下已經生出的案例(monkeypatch):
     plan = {"schema_ddl": ["CREATE TABLE t (a INT)"],
             "conditions": [{"id": "C1", "desc": "x"}, {"id": "C2", "desc": "y"}],
             "cases": [{"case_id": "1", "condition_id": "C1", "direction": "true",
@@ -282,7 +292,7 @@ def _agent(structure):
 
 
 def _bad_structure(monkeypatch):
-    return {"supported": True, "table": "沒有這張表"}, "結構不能用:"
+    return {"supported": True, "table": "沒有這張表"}, "模型整理出的條件跟規格或資料表對不上:"
 
 
 def _unsupported(monkeypatch):
@@ -293,18 +303,18 @@ def _generator_error(monkeypatch):
     def boom(*a):
         raise ValueError("內部細節")
     monkeypatch.setattr(spec_struct, "build_plan", boom)
-    return spec_struct.EXAMPLE_R140, "照結構產生測資時出錯(ValueError)"
+    return spec_struct.EXAMPLE_R140, "程式產生測資時出錯(ValueError)"
 
 
 def _rows_not_fit(monkeypatch):
     plan, gaps = spec_struct.build_plan(spec_struct.norm_ir(copy.deepcopy(spec_struct.EXAMPLE_R140)), _R140)
     plan["cases"][0]["rows"][0] = plan["cases"][0]["rows"][0][:2]
     monkeypatch.setattr(spec_struct, "build_plan", lambda *a: (plan, gaps))
-    return spec_struct.EXAMPLE_R140, "個案例不合資料表定義"
+    return spec_struct.EXAMPLE_R140, "筆測資放不進資料表"
 
 
 @pytest.mark.parametrize("make", [_unsupported, _bad_structure, _generator_error, _rows_not_fit])
-def test_退回原本的做法時MR上寫出原因(review, monkeypatch, make):
+def test_改用模型產生時MR上寫出原因(review, monkeypatch, make):
     structure, want = make(monkeypatch)
     monkeypatch.setattr(spec_exec, "run_agent", _agent(structure))
     monkeypatch.setattr(spec_exec, "call_incomplete", lambda meta, profile: None)
@@ -313,8 +323,8 @@ def test_退回原本的做法時MR上寫出原因(review, monkeypatch, make):
     async def gen(cfg, code, text):
         return await real(cfg, "R-140", _R140)
     report, body = review(generate=gen, execute=_execute_as_expected, limit=60)
-    assert "**沒有用程式產生,改用原本的做法(模型逐筆寫測資)**。原因:" in body and want in body
-    assert "內部細節" not in body and "資料與預期結果由程式產生" not in body
+    assert "測資:**模型產生**(模型直接寫出測資與預期結果)。這份規格用不了程式產生,原因:" in body and want in body
+    assert "內部細節" not in body and "測資:程式產生" not in body
     assert "測資共 2 筆:跑了 2 筆" in body, "退回的測資照樣執行"
     assert "structure_skipped" in report["_spec_exec"]
 
@@ -329,8 +339,8 @@ def _execute_as_expected(sql, plan, deadline=None, partial=None):
 
 def test_程式產生測資時MR上也寫(review):
     _, body = review(_plan(2), _fake_execute())
-    assert "測資:模型把規格整理成條件格式,資料與預期結果由程式產生" in body
-    assert "改用原本的做法" not in body
+    assert "測資:程式產生(模型把規格整理成條件" in body
+    assert "改用模型產生" not in body
 
 
 def _drop_branch3(ir):

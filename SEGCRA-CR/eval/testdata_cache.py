@@ -69,7 +69,7 @@ def _sha(text: str) -> str:
 
 def _prompt_hash(generation: str | None = None) -> str:
     """測資生成的 prompt 的雜湊,照生成方式選:結構路徑是抽結構的 prompt(欄位說明與範例),
-    原本的做法(或沒記生成方式的舊檔)是 TESTGEN 的 system prompt。改了哪一邊的 prompt,
+    模型產生(或沒記生成方式的舊檔)是 TESTGEN 的 system prompt。改了哪一邊的 prompt,
     只有那種生成方式的凍結檔對不上。"""
     if generation == "structure":
         from orchestrator import spec_struct

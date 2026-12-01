@@ -516,13 +516,13 @@ def _exec_counts(tally: dict) -> list[str]:
 
 def _spec_exec_section(report: dict) -> str:
     """總結裡寫執行驗證用哪一種做法生測資、跑了幾筆。看 MR 的人拿不到伺服器上的報告檔:
-    只寫在報告裡,他們看不到這次有沒有改用原本的做法、有多少沒驗到。"""
+    只寫在報告裡,他們看不到這次有沒有改用模型產生、有多少沒驗到。"""
     info = report.get("_spec_exec") or report.get("_spec_exec_partial") or {}
     lines = []
     if info.get("generation") == GENERATION_STRUCTURE:
-        lines.append("- 測資:模型把規格整理成條件格式,資料與預期結果由程式產生")
+        lines.append("- 測資:程式產生(模型把規格整理成條件,測資與預期結果由程式照條件產生)")
     elif info.get("structure_skipped"):
-        lines.append("- 測資:**沒有用程式產生,改用原本的做法(模型逐筆寫測資)**。原因:"
+        lines.append("- 測資:**模型產生**(模型直接寫出測資與預期結果)。這份規格用不了程式產生,原因:"
                      + _one_line(info["structure_skipped"]))
     if isinstance(info.get("tally"), dict):
         lines += _exec_counts(info["tally"])

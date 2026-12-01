@@ -33,9 +33,9 @@ from orchestrator.spec_exec import _shape_check, extract_rule_codes, generate_ca
 
 @pytest.fixture(autouse=True)
 def _no_structure_path(monkeypatch):
-    """這個檔案測的是原本的做法(模型逐筆寫測資:重試、補缺、骨架、截斷),會數模型被呼叫幾次。
+    """這個檔案測的是模型產生(模型逐筆寫測資:重試、補缺、骨架、截斷),會數模型被呼叫幾次。
     結構路徑(spec_struct,先呼叫一次模型抽結構)另外在 tests/test_spec_struct.py 測;這裡讓它
-    一律走不通,generate_cases 就直接退回原本的做法,呼叫次數跟以前一樣。"""
+    一律走不通,generate_cases 就直接改用模型產生,呼叫次數跟以前一樣。"""
     async def skip(*a, **kw):
         return spec_exec.spec_struct.StructResult(reason="測試:不走結構路徑")
     monkeypatch.setattr(spec_exec, "_structure_plan", skip)

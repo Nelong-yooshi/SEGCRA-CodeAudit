@@ -356,7 +356,7 @@ def test_測資生成與主審查用同一個完整度判斷(monkeypatch):
     cfg = load_config()
     limit = cfg.role_profile("testgen").max_output_tokens
     calls = []
-    async def _skip(*a, **kw):        # 這條測原本的做法(模型逐筆寫測資):結構路徑一律走不通
+    async def _skip(*a, **kw):        # 這條測模型產生(模型逐筆寫測資):結構路徑一律走不通
         return spec_exec.spec_struct.StructResult(reason="測試:不走結構路徑")
     monkeypatch.setattr(spec_exec, "_structure_plan", _skip)
 
