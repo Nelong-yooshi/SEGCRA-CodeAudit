@@ -395,6 +395,15 @@ def _check_archive_url(url: str) -> None:
         raise ArchiveDownloadError(problem)
 
 
+def resolve_ref(ref: str = "HEAD") -> str:
+    """分支名(HEAD = 預設分支)→ 完整的 commit 編號。給預先生成測資的指令用,不是給模型的工具。"""
+    import urllib.parse
+    sha = _api("GET", f"/repository/commits/{urllib.parse.quote(ref, safe='')}").get("id")
+    if not (isinstance(sha, str) and _SHA.fullmatch(sha)):
+        raise ValueError("GitLab 沒有回 commit 編號")
+    return sha
+
+
 def download_archive(sha: str, path: str = "", *, max_bytes: int) -> bytes:
     """以 GitLab `/repository/archive.tar.gz` 取回某個 commit 的程式碼(tar.gz 原始位元組)。
 

@@ -466,12 +466,18 @@ class Interrupted(Exception):
 
 _slots_lock = threading.Lock()
 _slots_used = 0
+_parallel: int | None = None         # 預先生成的指令用 --parallel 指定的(只影響那個行程)
+
+
+def set_parallel(n: int | None) -> None:
+    global _parallel
+    _parallel = n
 
 
 def _take_slot() -> bool:
     global _slots_used
     with _slots_lock:
-        if _slots_used >= generate_parallel():
+        if _slots_used >= (_parallel or generate_parallel()):
             return False
         _slots_used += 1
         return True
