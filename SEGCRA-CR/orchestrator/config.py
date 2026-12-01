@@ -30,6 +30,9 @@ class ModelProfile:
     # 不是所有端點都吃這個參數,所以預設不送:送了不支援的參數可能被整個請求退回,
     # 那會比「多花一點 token」嚴重得多。
     reasoning_effort: str | None = None
+    # 模型的版本(選填,不送給端點):同一個名稱換了模型檔時改這個值,存起來的測資才會重生
+    # (見 testdata_store)
+    model_version: str | None = None
 
 
 def _env_float(name: str, lo: float, hi: float) -> float:

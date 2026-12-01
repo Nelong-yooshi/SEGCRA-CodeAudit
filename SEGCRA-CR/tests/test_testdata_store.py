@@ -219,6 +219,15 @@ def test_模型改了(env):
     assert _changed(env, before, after) == {g: {"模型"} for g in (ts.STRUCTURE, ts.MODEL)}
 
 
+def test_設定檔寫的模型版本改了也重生(env):
+    before = env.req()
+    other = copy.deepcopy(env.cfg)
+    for p in other.profiles.values():
+        p["model_version"] = "2"
+    assert _changed(env, before, ts.make_request(other, "R-140", R140)) == {
+        g: {"模型"} for g in (ts.STRUCTURE, ts.MODEL)}
+
+
 def test_生成程式改了(env, monkeypatch):
     before = env.req()
     monkeypatch.setattr(spec_exec, "_FILL_ROUNDS", 1)
@@ -735,3 +744,8 @@ def test_預設是開的(monkeypatch):
     monkeypatch.setenv("TESTDATA_REUSE", "off")
     assert ts.enabled() is False
     assert os.environ["TESTDATA_REUSE"] == "off"
+
+
+def test_評測預設不重用():
+    text = (spec_exec.PKG_ROOT / "eval" / "run_eval.py").read_text(encoding="utf-8")
+    assert 'os.environ.setdefault("TESTDATA_REUSE", "off")' in text
