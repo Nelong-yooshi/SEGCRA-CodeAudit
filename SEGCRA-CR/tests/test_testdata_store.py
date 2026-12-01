@@ -800,3 +800,15 @@ def test_審查的工作遇到未完成的_不再生一次(env):
     job = ts.job_for(env.cfg, env.req(), R140, ts.Store())
     assert job.done.wait(10)
     assert m.calls == [] and job.reused and env.read()["status"] == "incomplete"
+
+
+def test_同一個行程正在生成時_共用同一個工作_不靠檔案鎖(env, monkeypatch):
+    """沒有檔案鎖的平台(或鎖開不了)也只生一次。"""
+    monkeypatch.setattr(ts, "fcntl", None)
+
+    async def wait():
+        await asyncio.sleep(0.3)
+        return STRUCT
+    m = env.llm(structure=lambda n: wait())
+    jobs = [ts.job_for(env.cfg, env.req(), R140, ts.Store()) for _ in range(2)]
+    assert jobs[0] is jobs[1] and jobs[0].done.wait(10) and m.calls == ["structure"]
