@@ -400,6 +400,8 @@ BASELINE_NOTE = ("⚠  裸模型對照:只給模型看 MR 的標題、描述與 
 
 
 async def run(args) -> int:
+    # 評測量的是生成本身:預設不重用存起來的測資(要重用就先設 TESTDATA_REUSE=on)
+    os.environ.setdefault("TESTDATA_REUSE", "off")
     cfg = load_config()
     if getattr(args, "frozen_testdata", False):
         # 只套在這次執行:規格有凍結檔(eval/freeze_testdata.py 存的)就跳過測資生成

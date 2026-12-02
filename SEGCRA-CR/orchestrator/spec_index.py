@@ -247,6 +247,27 @@ def choose(index: SpecIndex, files) -> SpecChoice:
                            f"{project} 的規格{hint})")
 
 
+def choose_each(index: SpecIndex, files) -> tuple:
+    """MR 改到的程式分屬好幾個 project、而且每一個都對到剛好一份規格時:((編號, 代號, 規格, 檔案清單), …)。
+
+    其他情況(只有一個 project、有檔案不屬於任何 project、搬了 project、有 project 對不到)回空的:
+    照 choose 的結果記成無規格可驗,不拿對得到的那幾份代表整個 MR。"""
+    if index is None or index.error:
+        return ()
+    groups: dict = {}
+    for f in files or ():
+        if not isinstance(f, dict) or not _is_program(f.get("path"), index):
+            continue
+        choice = choose(index, [f])
+        project, _ = project_of(f["path"], index)
+        if choice.text is None or project is None:
+            return ()
+        groups.setdefault((project, choice.code, choice.text), []).append(f)
+    if len(groups) < 2:
+        return ()
+    return tuple((p, c, t, tuple(fs)) for (p, c, t), fs in sorted(groups.items(), key=lambda g: g[0][:2]))
+
+
 # ------------------------------------------------------------------ 讀規格
 def load_index(versions: dict, *, prefix: str = "", model_paths=DEFAULT_MODEL_PATHS,
                macro_paths=DEFAULT_MACRO_PATHS, real_mode: bool | None = None, download=None,

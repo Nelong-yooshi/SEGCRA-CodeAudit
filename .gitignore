@@ -11,6 +11,8 @@ __pycache__/
 
 # 執行產物
 review_output/
+# 執行驗證存起來重用的測資(TESTDATA_STORE 沒設時)
+testdata_store/
 **/eval/_output/
 # --dump-reports 的落檔目錄(一律用 _ 開頭命名)。跑批的正式 baseline 是交付物、
 # 要能 commit(見 eval/BASELINE.md),但臨時跑一兩個 case 的存檔不必進版控。

@@ -2,6 +2,8 @@
 """檢查凍結的測資計畫抓不抓得到寫錯的 SQL——凍結前後都該跑一次。
 
   python eval/check_frozen_testdata.py R-140
+  python eval/check_frozen_testdata.py R-140 --structure            # 結構路徑:手寫的範例結構
+  python eval/check_frozen_testdata.py R-140 --structure 結構檔     # 結構路徑:模型抽的結構
 
 `coverage_gaps` 為 0 只代表「每個條件都有 true/false 兩向的案例」,不代表每個條件
 都驗到了:反向案例若同時讓兩個條件不成立(例如只有一筆 1,000 元、總額也低於
@@ -177,21 +179,54 @@ def mutate(sql: str, old: str, new: str, where: str = "1/1") -> str:
     return sql[:i] + new + sql[i + len(old):]
 
 
+def structure_plan(code: str, source: str):
+    """結構路徑(#56)產生的測資計畫:source 是「手寫」(spec_struct 的範例結構)或結構檔的路徑
+    (模型抽結構的原始輸出也可以,用 extract_json 取出)。結構檢查不過就印出原因、回 (None, ...)。"""
+    import copy
+    from orchestrator import spec_struct
+    from orchestrator.agent import extract_json
+    spec = (PKG_ROOT / "specs" / f"{code}.md").read_text(encoding="utf-8")
+    if source == "手寫":
+        ir = dict(spec_struct.EXAMPLES).get(code)
+        if ir is None:
+            print(f"{code} 沒有手寫的範例結構(見 spec_struct.EXAMPLES);請給結構檔")
+            return None, [], []
+    else:
+        ir = extract_json(Path(source).read_text(encoding="utf-8"))
+    problems = spec_struct.validate(copy.deepcopy(ir), spec)
+    if problems:
+        print("結構檢查不過:" + ";".join(problems))
+        return None, [], []
+    plan, gaps = spec_struct.build_plan(spec_struct.norm_ir(copy.deepcopy(ir)), spec)
+    plan, shape_gaps, dropped = _shape_check(plan)
+    return plan, gaps + shape_gaps, dropped
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("spec_code", help="規則碼,如 R-140(要有凍結檔與 REFERENCE/MUTANTS 設定)")
+    ap.add_argument("--structure", metavar="結構", nargs="?", const="手寫",
+                    help="不讀凍結檔,改用結構路徑(#56)產生的測資:不給值用 spec_struct 裡手寫的範例結構,"
+                         "給檔名就讀那份結構(模型抽結構的原始輸出,或結構 JSON)")
     args = ap.parse_args()
     code = args.spec_code
     if code not in REFERENCE or code not in MUTANTS:
         print(f"{code} 沒有設定正向對照或寫錯的版本(見本檔的 REFERENCE / MUTANTS)")
         return 1
 
-    path = testdata_cache._path(code)
-    if not path.exists():
-        print(f"找不到凍結檔 {path}")
-        return 1
-    plan, gaps, dropped = _shape_check(json.loads(path.read_text(encoding="utf-8"))["plan"])
-    print(f"{code} 凍結檔:{len(plan['cases'])} 案例、{len(gaps)} 缺口、{len(dropped)} 個形狀不合法被剔除")
+    if args.structure is not None:
+        plan, gaps, dropped = structure_plan(code, args.structure)
+        if plan is None:
+            return 1
+        print(f"{code} 結構路徑({args.structure}):{len(plan['cases'])} 案例、{len(gaps)} 缺口、"
+              f"{len(dropped)} 個形狀不合法被剔除")
+    else:
+        path = testdata_cache._path(code)
+        if not path.exists():
+            print(f"找不到凍結檔 {path}")
+            return 1
+        plan, gaps, dropped = _shape_check(json.loads(path.read_text(encoding="utf-8"))["plan"])
+        print(f"{code} 凍結檔:{len(plan['cases'])} 案例、{len(gaps)} 缺口、{len(dropped)} 個形狀不合法被剔除")
 
     sql = reference_sql(code)
     ok = execute_cases(sql, plan)

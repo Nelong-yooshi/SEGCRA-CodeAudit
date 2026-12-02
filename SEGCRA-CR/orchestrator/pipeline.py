@@ -9,6 +9,7 @@ import json
 import os
 import re
 import time
+from dataclasses import dataclass
 import unicodedata
 from collections import Counter
 from typing import NamedTuple
@@ -58,6 +59,8 @@ from . import spec_index, table_defs, upstream_tables
 from .dbt_context import PROJECT_FILE_REMOVED, PROJECT_YAML_INVALID, check_yaml_files_isolated
 from .dbt_project import YAML_MODELS_NOT_LIST, YAML_SYNTAX
 from .spec_exec import SpecLookup, find_spec, run_spec_exec
+from .spec_struct import GENERATION_STRUCTURE
+from . import testdata_store
 from .tool_hub import REFUSED_OTHER_MR, REFUSED_OTHER_REF, ToolHub
 from toolbox.sqltools import LINT_INCOMPLETE_CODE, LINT_MAX_CHARS, LINT_TIMEOUT_SECONDS
 from toolbox.sqltools import run_rules, run_rules_on_template
@@ -476,6 +479,86 @@ def _pending_section(report: dict) -> str:
     lines += [f"- {_place(fd)}" for fd in pending[_PENDING_LISTED:]]
     return (f"\n\n**另有 {len(pending)} 項待驗證**(仲裁沒有結論,或某一環節未完成;"
             f"不是確定的缺陷、未計入分數,需人工確認):\n" + "\n".join(lines))
+
+
+_EXEC_LISTED = 20
+EXEC_STAGE = "執行驗證"
+_REF_NAME = re.compile(r"\bref\(\s*(?:['\"][^'\"]*['\"]\s*,\s*)?['\"]([^'\"]+)['\"]")
+
+
+def _one_line(text, limit: int = 300) -> str:
+    """放進總結的一行字:空白併成一個、拿掉會改變 Markdown 排版的反引號與角括號(原因可能是
+    模型寫的),過長截斷。"""
+    text = re.sub(r"[`<>]", "", " ".join(str(text).split()))
+    return text if len(text) <= limit else text[:limit] + "…"
+
+
+def _exec_counts(tally: dict) -> list[str]:
+    """執行驗證的筆數,一行一件事。數字照 spec_exec._tally,不另外算。"""
+    n = {k: v for k, v in tally.items() if isinstance(v, int)}
+    lines = [f"- 測資共 {n['planned']} 筆:跑了 {n['ran']} 筆,通過 {n['ok']} 筆,"
+             f"結果跟預期不同 {n['mismatched']} 筆,沒跑到 {n['not_run']} 筆"]
+    if n["rejected"]:
+        lines.append(f"- 另有 {n['rejected']} 筆測資沒有通過檢查,沒有執行")
+    if n["mismatched"]:
+        sql = list(tally.get("sql_fault") or [])
+        if sql:
+            ids = "、".join(sql[:_EXEC_LISTED]) + ("…" if len(sql) > _EXEC_LISTED else "")
+            what = ("LLM 判斷是 SQL 錯的(上游由測資代替,這個判斷不採用)" if tally.get("stand_ins")
+                    else "LLM 判斷是 SQL 錯的")
+            lines.append(f"- 不同的那些裡,{what} {len(sql)} 筆:{ids}")
+        else:
+            lines.append("- 不同的那些裡,LLM 判斷是 SQL 錯的 0 筆")
+        lines.append(f"- LLM 判斷是測資錯的 {n['testdata_fault']} 筆,判斷沒有結論的 {n['inconclusive']} 筆,"
+                     f"沒判斷到的 {n['not_judged']} 筆(待人工確認)"
+                     + (f"——其中超過判斷次數上限 {n['over_limit']} 筆、時間到了 {n['no_time']} 筆"
+                        if n["over_limit"] or n["no_time"] else ""))
+        if n["empty_read"]:
+            lines.append(f"- 規則讀的表在案例裡沒有資料、沒有送去判斷的 {n['empty_read']} 筆")
+    return lines
+
+
+def _exec_lines(info: dict) -> list[str]:
+    """一份規格的執行驗證:用哪一種做法、測資哪裡來的、幾筆。"""
+    lines = []
+    if info.get("generation") == GENERATION_STRUCTURE:
+        lines.append("- 測資:程式產生(模型把規格整理成條件,測資與預期結果由程式照條件產生)")
+    elif info.get("structure_skipped"):
+        lines.append("- 測資:**模型產生**(模型直接寫出測資與預期結果)。這份規格用不了程式產生,原因:"
+                     + _one_line(info["structure_skipped"]))
+    if isinstance(info.get("testdata"), dict):
+        lines.append(_testdata_line(info["testdata"]))
+    if isinstance(info.get("tally"), dict):
+        lines += _exec_counts(info["tally"])
+    return lines
+
+
+def _testdata_line(t: dict) -> str:
+    """測資是重用的還是新生成的、完成或未完成、幾筆、幾個缺口。"""
+    made = f"{t['cases']} 筆、覆蓋缺口 {t['gaps']} 個"
+    if t["background"]:
+        return f"- 測資來源:這次還沒生完({made}),生成在背景繼續,做完會存起來給下一次用"
+    if not t["stored"]:
+        return f"- 測資來源:這次新生成({made}),沒有存起來"
+    state = ("完成" if t["status"] == testdata_store.COMPLETE
+             else f"未完成(超過生成的時間上限,連續 {t['timeouts']} 次)")
+    source = f"重用 {t['created_at']} 生成的" if t["reused"] else "這次新生成"
+    return f"- 測資來源:{source}({t['by']});{state};{made}"
+
+
+def _spec_exec_section(report: dict) -> str:
+    """總結裡寫執行驗證用哪一種做法生測資、跑了幾筆。看 MR 的人拿不到伺服器上的報告檔:
+    只寫在報告裡,他們看不到這次有沒有改用模型產生、有多少沒驗到。"""
+    info = report.get("_spec_exec") or report.get("_spec_exec_partial") or {}
+    if isinstance(info.get("specs"), list):
+        # 對到好幾份規格:逐份寫
+        blocks = [f"\n規格 {_one_line(s.get('spec_code'), 80)}:{'通過' if s.get('passed') else '**沒有通過**'}\n\n"
+                  + ("\n".join(_exec_lines(s)) or "- 沒有執行(原因見待驗證)") for s in info["specs"]]
+        return "\n\n**執行驗證**(對到好幾份規格,全部通過才算通過):\n" + "\n".join(blocks)
+    lines = _exec_lines(info)
+    if not lines:
+        return ""
+    return "\n\n**執行驗證**:\n" + "\n".join(lines)
 
 
 # 回寫的步驟(寫進 report["_writeback"] 的鍵 → 報告與 log 上的名稱)與失敗的種類
@@ -1948,6 +2031,132 @@ def _table_versions_in_mr(mr: dict) -> dict:
     return out
 
 
+@dataclass(frozen=True)
+class _ExecUnit:
+    """MR 對到好幾份規格時,其中一份:規格,以及拿哪些檔案去驗(problem 有值 = 沒有東西可以驗的原因)。"""
+    code: str
+    text: str
+    files: tuple = ()
+    problem: str | None = None
+
+
+def _exec_units(mr: dict, dbt_ctx: DbtContext | None, spec_text, own_note,
+                affected_specs: tuple[SpecForModels, ...], affected) -> tuple:
+    """MR 對到好幾份規格時,每一份各自拿什麼 SQL 去驗。回傳 (各份, 另外不能算通過的原因)。
+    只有一份(或對不到)時回 ((), ()),照單份的流程。
+
+    - MR 改到好幾個 project 的程式:每份規格驗自己 project 資料夾裡改到的檔案(其中要跑哪一個跟單份
+      一樣:最後一個有內容的)。
+    - MR 沒有程式檔(只改了 macro):每份規格驗它受影響的 model 裡最後的那一個(沒有被其他受影響的
+      model ref() 的);不只一個、或取不到內容時不挑,那份記成待驗證。"""
+    if not spec_text and own_note:
+        groups = spec_index.choose_each(spec_index.current_index(), mr.get("files", []))
+        return tuple(_ExecUnit(code, text, files) for _, code, text, files in groups), ()
+    if spec_text or own_note or len(affected_specs) < 2 or dbt_ctx is None or dbt_ctx.project is None:
+        return (), ()
+    units = []
+    for spec in affected_specs:
+        texts = {m: dbt_ctx.project.files.get(m) for m in spec.models}
+        used = {n for t in texts.values() if t for n in _REF_NAME.findall(t)}
+        final = [m for m, t in texts.items() if t and m.rsplit("/", 1)[-1][:-len(".sql")] not in used]
+        if len(final) != 1:
+            units.append(_ExecUnit(spec.code, spec.text, problem=(
+                f"受影響的 model 裡不只一個是最後的輸出({len(final)} 個),無法決定拿哪一個來驗")))
+            continue
+        path = f"{dbt_ctx.prefix}/{final[0]}" if dbt_ctx.prefix else final[0]
+        units.append(_ExecUnit(spec.code, spec.text, ({"path": path, "full_content": texts[final[0]]},)))
+    missing = [m.path for m in affected.models if m.spec is None] if affected is not None else []
+    missing += list(affected.unchecked) if affected is not None else []
+    extra = ((f"另有 {len(missing)} 個受影響的 model 沒有對到規格或沒有檢查到,沒有經過執行驗證",)
+             if missing else ())
+    return tuple(units), extra
+
+
+def _prepare_exec(exec_mr: dict, exec_text, spec_text, exec_specs, dbt_ctx, dbt_cfg) -> tuple:
+    """交給執行驗證的規格補上表定義與上游表、dbt model 展開成純 SQL。
+    回傳 (MR, 規格, 表定義紀錄, 上游紀錄, 展開紀錄)。"""
+    exec_text, repo_tables = _with_repo_tables(exec_text, exec_mr)
+    exec_text, upstream = _with_upstream_tables(exec_text, exec_mr, dbt_ctx, dbt_cfg)
+    exec_mr, dbt_exec = _dbt_exec_mr(exec_mr, exec_text, spec_text, exec_specs, dbt_ctx, dbt_cfg,
+                                     (upstream or {}).get("snapshots") or (),
+                                     (upstream or {}).get("blocked"))
+    return exec_mr, exec_text, repo_tables, upstream, dbt_exec
+
+
+async def _run_exec_units(cfg, hub, mr: dict, units, extra, dbt_ctx, progress: dict,
+                          deadline: float) -> tuple[dict, list, set]:
+    """每份規格各自用自己的測資驗對應的 SQL,合成一份結果。全部通過才算通過,有一份沒跑完或不通過就
+    不算。回傳 (結果, 各份的(表定義, 上游, 展開)紀錄, 真的執行了的檔案)。
+
+    時間照剩下的份數平分,前面沒用完的讓給後面;已經有測資的先跑。一份出錯不影響其他份。"""
+    ready, order = [], []
+    for u in units:
+        try:
+            if u.problem is None:
+                prepared = _prepare_exec(_mr_for_spec_exec({**mr, "files": list(u.files)}, dbt_ctx),
+                                         u.text, u.text, (), dbt_ctx, cfg.dbt)
+                cached = (testdata_store.enabled() and testdata_store.Store().find(
+                    testdata_store.make_request(cfg, u.code, prepared[1])) is not None)
+                ready.append((not cached, u, prepared, None))
+            else:
+                ready.append((False, u, None, None))
+        except Exception as e:               # noqa: BLE001 — 一份組不出來不影響其他份
+            ready.append((False, u, None, e))
+    order = sorted(ready, key=lambda x: x[0])
+    findings, specs, records, executed, seconds = [], [], [], set(), {}
+    for k, (_, u, prepared, error) in enumerate(order):
+        one = {}
+        stage: dict = {}
+        result = None
+        if u.problem is not None:
+            found = [{"file": MR_CONTENT_FILE, "line": 0, "severity": "major", "stage": EXEC_STAGE,
+                      "title": "[執行驗證] 有一份規格沒有驗", "detail": f"{u.problem}。記成待驗證,不得自動放行。",
+                      "suggestion": "依這份規格人工核對,或另外送審要驗的 model。", "citations": [],
+                      "_source": PROGRAM_SOURCE}]
+        elif error is not None:
+            found = [_incomplete_finding("執行驗證", error)]
+        else:
+            exec_mr, text, repo_tables, upstream, dbt_exec = prepared
+            records.append((repo_tables, upstream, dbt_exec))
+            limit = max(0.0, deadline - time.monotonic()) / (len(order) - k)
+            try:
+                if limit < MIN_STAGE_SECONDS:
+                    raise _SpecExecSkipped(_NO_TIME_REASON)
+                with llm_deadline(limit, MIN_STAGE_SECONDS):
+                    result = await asyncio.wait_for(
+                        run_spec_exec(cfg, hub, exec_mr, u.code, text, progress=stage,
+                                      deadline=time.monotonic() + limit,
+                                      stand_ins=_executed_stand_ins(dbt_exec),
+                                      snapshots=_executed_snapshots(upstream, dbt_exec)),
+                        timeout=limit)
+                found = result["findings"]
+                if result.get("executed_file"):
+                    executed.add(result["executed_file"])
+            except _SpecExecSkipped as skipped:
+                found = [_incomplete_finding("執行驗證", reason=str(skipped))]
+            except asyncio.TimeoutError:
+                found = [_timeout_finding(_spec_exec_stage(stage), limit, limit)]
+            except Exception as e:           # noqa: BLE001 — 一份出錯不影響其他份
+                found = [_incomplete_finding(_spec_exec_stage(stage), e)]
+        findings += [{**f, "detail": f"規格 {u.code}:{f.get('detail', '')}"} for f in found]
+        one = {k2: v for k2, v in (result or {}).items() if k2 != "findings"}
+        for name, s in ((result or {}).get("stage_seconds") or {}).items():
+            seconds[name] = round(seconds.get(name, 0) + s, 1)
+        specs.append({**one, **({} if result else dict(stage.get("audit") or {})),
+                      "spec_code": u.code, "passed": (result or {}).get("passed") is True})
+    for why in extra:
+        findings.append({"file": MR_CONTENT_FILE, "line": 0, "severity": "major", "stage": EXEC_STAGE,
+                         "title": "[執行驗證] 有受影響的 model 沒有驗", "detail": f"{why}。不得自動放行。",
+                         "suggestion": "確認那些 model 的規格,人工核對。", "citations": [],
+                         "_source": PROGRAM_SOURCE})
+    progress["seconds"] = seconds
+    # 條件與案例放在各份裡:判斷校準拿的是單一規格、單一檔案的結果,不能把好幾份混在一起對
+    return ({"passed": bool(specs) and not extra and all(s["passed"] for s in specs),
+             "spec_code": None, "specs": specs, "conditions": [], "case_results": [],
+             "coverage_gaps": [f"{s['spec_code']}:{g}" for s in specs for g in s.get("coverage_gaps") or []],
+             "dropped_cases": [], "stage_seconds": seconds, "findings": findings}, records, executed)
+
+
 def _with_repo_tables(exec_text, exec_mr: dict) -> tuple:
     """執行驗證用的規格補上 specs/tables/ 的表定義(見 table_defs)。回傳 (規格, 紀錄或 None)。
     只在 dbt 開啟(這份審查有對照表)時才有;規格本身已經定義的表以規格為準。"""
@@ -2696,6 +2905,8 @@ async def review_mr(cfg: Config, mr_id: str, profile_name: str | None = None,
         dbt_exec = None
         repo_tables = None                 # 執行驗證用到的 specs/tables/ 表定義(見 table_defs)
         upstream = None                    # 沿 ref() 推出的上游表結構(見 upstream_tables)
+        unit_records: list = []            # 對到好幾份規格時,各份的(表定義, 上游, 展開)紀錄
+        unit_executed: set = set()
         try:
             # 端點無法使用時整段不跑:測資生成要呼叫模型。找不到規格等不用模型的結果這次不會出現,
             # 但它們本來就是交人工,決策不受影響;端點恢復後重新審查就看得到
@@ -2704,25 +2915,28 @@ async def review_mr(cfg: Config, mr_id: str, profile_name: str | None = None,
             if spec_limit is None:
                 raise _SpecExecSkipped(_NO_TIME_REASON)
             # 交給執行驗證的 MR 與規格也在 try 裡:組不出來同樣記成執行驗證未完成
+            units, units_extra = _exec_units(mr, dbt_ctx, spec_text, own_note, affected_specs, affected)
             exec_mr = _mr_for_spec_exec(mr, dbt_ctx)
             # MR 的程式對不到規格(有原因)時,也不拿受影響 model 的規格去驗:執行驗證照實記「無規格可驗」
             exec_specs = () if own_note else affected_specs
             exec_code, exec_text = _spec_for_exec(spec_code, spec_text, exec_specs, exec_mr)
-            exec_text, repo_tables = _with_repo_tables(exec_text, exec_mr)
-            exec_text, upstream = _with_upstream_tables(exec_text, exec_mr, dbt_ctx, cfg.dbt)
-            exec_mr, dbt_exec = _dbt_exec_mr(exec_mr, exec_text, spec_text, exec_specs,
-                                             dbt_ctx, cfg.dbt,
-                                             (upstream or {}).get("snapshots") or (),
-                                             (upstream or {}).get("blocked"))
+            if not units:
+                exec_mr, exec_text, repo_tables, upstream, dbt_exec = _prepare_exec(
+                    exec_mr, exec_text, spec_text, exec_specs, dbt_ctx, cfg.dbt)
             # 執行驗證裡有好幾次模型呼叫(測資生成、重試、仲裁),越後面的剩的時間越少:
             # 每一次各自用那一刻剩下的(見 agent.llm_deadline / request_timeout)
             with llm_deadline(spec_limit, MIN_STAGE_SECONDS):
-                spec_result = await asyncio.wait_for(
-                    run_spec_exec(cfg, hub, exec_mr, exec_code, exec_text,
-                                  progress=progress, deadline=deadline,
-                                  stand_ins=_executed_stand_ins(dbt_exec),
-                                  snapshots=_executed_snapshots(upstream, dbt_exec)),
-                    timeout=spec_limit)
+                if units:
+                    spec_result, unit_records, unit_executed = await asyncio.wait_for(
+                        _run_exec_units(cfg, hub, mr, units, units_extra, dbt_ctx, progress, deadline),
+                        timeout=spec_limit)
+                else:
+                    spec_result = await asyncio.wait_for(
+                        run_spec_exec(cfg, hub, exec_mr, exec_code, exec_text,
+                                      progress=progress, deadline=deadline,
+                                      stand_ins=_executed_stand_ins(dbt_exec),
+                                      snapshots=_executed_snapshots(upstream, dbt_exec)),
+                        timeout=spec_limit)
         except _SpecExecSkipped as skipped:
             report.setdefault("findings", []).append(
                 _incomplete_finding("執行驗證", reason=str(skipped)))
@@ -2743,6 +2957,9 @@ async def review_mr(cfg: Config, mr_id: str, profile_name: str | None = None,
             # 沒有結果也要留下各階段花了多少秒:時間上限要照這些數字訂,
             # 而「逾時那次」正是最需要知道時間花在哪裡的一次。
             report["_spec_exec_stage_seconds"] = progress.get("seconds", {})
+            # 整段沒有結果(逾時、出錯):模型自己輸出的同名欄位不算數;已經知道的生成方式照樣留著
+            report.pop("_spec_exec", None)
+            report["_spec_exec_partial"] = dict(progress.get("audit") or {})
         clock.lap("spec_exec")
         # 收尾(finish)與總時間要等回寫完才記得到,由 clock.finish() 補進同一個 dict。
         # 模型自己輸出的同名欄位在這裡被蓋掉
@@ -2757,7 +2974,11 @@ async def review_mr(cfg: Config, mr_id: str, profile_name: str | None = None,
         report = enforce_dbt_exec_note(report, dbt_exec)  # dbt model 沒有送進沙盒的原因
         report = enforce_repo_tables(report, repo_tables)  # 用了哪些 specs/tables/ 的表定義
         report = enforce_upstream_tables(report, upstream)  # 沿 ref() 推出了哪些上游表結構
-        report = enforce_dbt_unexecuted(report, mr, dbt_ctx, cfg.dbt, executed_dbt)  # dbt 的變更沒被執行驗證到
+        if unit_records:
+            report = _enforce_unit_records(report, unit_records)
+        # 對到好幾份規格時,各份執行過的檔案不算「沒有執行」,看剩下的
+        report = enforce_dbt_unexecuted(report, _without_files(mr, unit_executed), dbt_ctx, cfg.dbt,
+                                        executed_dbt)  # dbt 的變更沒被執行驗證到
         report = enforce_spec_change(report, mr)  # MR 改到規格檔:改了什麼、前後是否一致
         # SQL_DIALECT 不是 tsql(開發測試用):規則層用別的方言解析,結果會跟正式環境不同。
         # 每一份審查的 log、報告、MR 的總結都寫一句,不能只在啟動時說一次
@@ -2886,6 +3107,7 @@ async def review_mr(cfg: Config, mr_id: str, profile_name: str | None = None,
             _record_writeback(writeback, mr_id, "summary", await hub.call("gitlab__post_summary", {
                 "mr_id": mr_id,
                 "body": f"**決策:{decision_text}**\n\n{report.get('summary', '')}"
+                        + _spec_exec_section(report)
                         + _pending_section(report)
                         + _unposted_section(unposted)
                         + _writeback_section(writeback, label, report.get("_resolve_unfinished")),
@@ -3749,6 +3971,30 @@ def enforce_dbt_unexecuted(report: dict, mr: dict, dbt_ctx: DbtContext | None,
                   "dbt 樣板目前不會送進沙盒執行,這些變更沒有經過執行驗證,不得自動放行。",
         "suggestion": "以 dbt compile 取得展開後的 SQL,人工依核定規格核對。",
         "citations": []})
+    return report
+
+
+def _without_files(mr: dict, paths: set) -> dict:
+    if not paths:
+        return mr
+    return {**mr, "files": [f for f in mr.get("files", [])
+                            if not (isinstance(f, dict) and f.get("path") in paths)]}
+
+
+@_isolated_stage("對到好幾份規格的說明")
+def _enforce_unit_records(report: dict, records) -> dict:
+    """對到好幾份規格時,各份的說明(用了哪些表定義、上游怎麼推的、有沒有展開)併成各一條。"""
+    tables = {"tables": [t for r, _, _ in records if r for t in r.get("tables", [])],
+              "notes": list(dict.fromkeys(n for r, _, _ in records if r for n in r.get("notes", [])))}
+    if tables["tables"] or tables["notes"]:
+        report = enforce_repo_tables(report, tables)
+    ups = [u for _, u, _ in records if u]
+    if ups:
+        report = enforce_upstream_tables(report, {
+            "tables": [t for u in ups for t in u.get("tables") or []],
+            "reason": ";".join(dict.fromkeys(u["reason"] for u in ups if u.get("reason"))) or None})
+    for _, _, dbt_exec in records:
+        report = enforce_dbt_exec_note(report, dbt_exec)
     return report
 
 

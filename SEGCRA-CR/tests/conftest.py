@@ -46,3 +46,9 @@ def _cold_read_not_flagged(request, monkeypatch):
 def real_cold_read():
     """用真的冷讀流程(組輸入、解析、位置對應)。模型呼叫仍要換掉 cold_read.run_agent。"""
     return cold_read
+
+
+@pytest.fixture(autouse=True)
+def _testdata_not_reused(monkeypatch):
+    """測資不存也不重用:別的測試要的是「這次真的生成」。測存放與重用的自己打開(並指到暫存目錄)。"""
+    monkeypatch.setenv("TESTDATA_REUSE", "off")

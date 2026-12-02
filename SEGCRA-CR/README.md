@@ -110,6 +110,10 @@ scripts/sandbox.sh start
 
 # 4) 單檔確定性預掃(不經 LLM;給桌邊 IDE agent 照 instructions 跑的檢查入口)
 .venv/bin/python tools/prescan.py path/to/change.sql   # 有 blocker/major 時 exit 1
+
+# 執行驗證的測資:預先生好、看狀態(見 docs/05「測資存起來重用」)
+.venv/bin/python tools/testdata.py generate
+.venv/bin/python tools/testdata.py list
 ```
 
 三個內附 fixture(審查結果寫到 `review_output/mr_<id>_review.json`):

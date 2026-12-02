@@ -258,6 +258,23 @@ def prepare_dbt_context(mr: dict, dbt_cfg: dict | None, *, real_mode: bool | Non
         return _failed(prefix, f"準備 dbt 專案時發生非預期錯誤({type(e).__name__})", layout)
 
 
+def project_context(sha: str, dbt_cfg: dict, *, real_mode: bool | None = None,
+                    load=load_dbt_project) -> DbtContext:
+    """某個 commit 的 dbt 專案(沒有 MR:預先生成測資用)。取不回來時 error 有值,不丟例外。"""
+    if real_mode is None:
+        from toolbox import gitlab
+        real_mode = gitlab.REAL_MODE
+    if real_mode is not True and load is load_dbt_project:
+        load = _load_from_fixtures
+    concat = dbt_cfg.get("sqlserver_schema_concat")
+    try:
+        prefix = check_project_dir(dbt_cfg.get("project_dir", ""))
+        return _prepare({"sha": sha, "files": []}, prefix, load, _summarize_isolated, None,
+                        concat if isinstance(concat, bool) else None, dbt_cfg.get("vars"))
+    except Exception as e:                  # noqa: BLE001 — 一律收斂成取回失敗
+        return _failed("", f"準備 dbt 專案時發生非預期錯誤({type(e).__name__})")
+
+
 def _failed(prefix: str, reason: str, layout: DbtLayout | None = None,
             broken: str | None = None) -> DbtContext:
     """專案取不回來:專案裡的檔案交人工(見模組說明),macro 反查也當成做不了——

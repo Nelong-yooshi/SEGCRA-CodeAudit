@@ -185,6 +185,9 @@ def test_測資生成每次都呼叫失敗_記成測資生成沒跑完(monkeypat
 def test_測資生成有過不合法的輸出_照舊交人工不算沒跑完(monkeypatch):
     """模型有回應、內容不能用:是模型或規格的問題,重試不一定會好,照舊是「測資生成失敗」。"""
     calls = []
+    async def _skip(*a, **kw):        # 這條測模型產生(模型逐筆寫測資):結構路徑一律走不通
+        return spec_exec.spec_struct.StructResult(reason="測試:不走結構路徑")
+    monkeypatch.setattr(spec_exec, "_structure_plan", _skip)
 
     async def bad_then_down(*a, **k):
         calls.append(1)
