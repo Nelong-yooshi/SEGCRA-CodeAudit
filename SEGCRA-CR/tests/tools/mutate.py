@@ -531,7 +531,7 @@ MUTANTS.update({
         '    if re.match(r"AS\\b", rest, re.I):\n        return ("computed", name)',
         '    if False:\n        return ("computed", name)'),
     "表定義:表名不比對檔名": (TD,
-        "    if (t_schema.lower(), t_name.lower()) != (schema.lower(), name.lower()):",
+        "    if t_name.lower() != name.lower() or (schema is not None and t_schema.lower() != schema.lower()):",
         "    if False:"),
     "表定義:不只一句 CREATE 也收": (TD,
         "    if len(creates) != 1:",
@@ -545,9 +545,9 @@ MUTANTS.update({
     "表定義:只有說明文字的段落不加圍欄": (TD,
         "    if _SPEC_FENCE.search(section) or not raw_ok:",
         "    if _SPEC_FENCE.search(section):"),
-    "表定義:收子目錄的檔": ("spec_index.py",
-        '              and path.startswith(TABLES_DIR + "/") and path.endswith(".md") and path.count("/") == 2}',
-        '              and path.startswith(TABLES_DIR + "/") and path.endswith(".md")}'),
+    "表定義:收子目錄的檔": (TD,
+        '        path.startswith(TABLES_DIR + "/") and path.endswith(".md") and path.count("/") == 2))',
+        '        path.startswith(TABLES_DIR + "/") and path.endswith(".md")))'),
     "表定義:mock 不讀本機的 tables/": ("spec_index.py",
         "    if tables_dir.is_dir():",
         "    if False:"),
@@ -2598,11 +2598,11 @@ MUTANTS.update({
      "        if m.type not in _REGULAR_TYPES:",
      "        if False:"),
  "解壓:副檔名不過濾": ("archive.py",
-     "        if not rel.lower().endswith(suffixes):",
+     "        if not rel.lower().endswith(suffixes) and not (suffixes == SPEC_SUFFIXES and is_table_sql_path(rel)):",
      "        if False:"),
  "解壓:副檔名比對分大小寫": ("archive.py",
-     "        if not rel.lower().endswith(suffixes):",
-     "        if not rel.endswith(suffixes):"),
+     "        if not rel.lower().endswith(suffixes) and not (suffixes == SPEC_SUFFIXES and is_table_sql_path(rel)):",
+     "        if not rel.endswith(suffixes) and not (suffixes == SPEC_SUFFIXES and is_table_sql_path(rel)):"),
  "解壓:單檔不設上限": ("archive.py",
      "        if m.size > MAX_FILE_BYTES:",
      "        if False:"),
@@ -2678,11 +2678,11 @@ MUTANTS.update({
      "        _split_relative(rel)                # 會解出的檔案:整條路徑嚴格檢查",
      "        pass"),
  "解壓:不解出的副檔名也做嚴格檢查(無關檔名讓整包失敗)": ("archive.py",
-     "        if not rel.lower().endswith(suffixes):\n"
+     "        if not rel.lower().endswith(suffixes) and not (suffixes == SPEC_SUFFIXES and is_table_sql_path(rel)):\n"
      "            continue                        # 不需要的副檔名:丟棄(例如 .md、.csv、.py)\n"
      "        _split_relative(rel)                # 會解出的檔案:整條路徑嚴格檢查",
      "        _split_relative(rel)\n"
-     "        if not rel.lower().endswith(suffixes):\n"
+     "        if not rel.lower().endswith(suffixes) and not (suffixes == SPEC_SUFFIXES and is_table_sql_path(rel)):\n"
      "            continue"),
  "解壓:目錄成員被當成特殊檔": ("archive.py",
      "        if not _under(rel, dirs) or m.isdir():",
@@ -4045,7 +4045,10 @@ MUTANTS.update({
         '    if is_dbt_template(rendered.sql):',
         '    if False:'),
     'dbt執行:pipeline 不展開': ('pipeline.py',
-        '    exec_mr, dbt_exec = _dbt_exec_mr(exec_mr, exec_text, spec_text, exec_specs, dbt_ctx, dbt_cfg,\n                                     (upstream or {}).get("snapshots") or (),\n                                     (upstream or {}).get("blocked"))\n',
+        '    exec_mr, dbt_exec = _dbt_exec_mr(exec_mr, exec_text, spec_text, exec_specs, dbt_ctx, dbt_cfg,\n'
+        '                                     (upstream or {}).get("snapshots") or (),\n'
+        '                                     (upstream or {}).get("blocked"),\n'
+        '                                     (upstream or {}).get("missing_source"))\n',
         '    dbt_exec = None\n'),
     'dbt執行:沒開 dbt 也展開': ('pipeline.py',
         '    if not dbt_cfg or dbt_cfg.get("enabled") is not True:\n        return None\n    if dbt_ctx is None',

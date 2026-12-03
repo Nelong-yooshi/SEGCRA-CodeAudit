@@ -2,9 +2,8 @@
 
 執行驗證要先在沙盒建出規則讀的表(spec_exec.execute_cases 依規格「資料表定義」建表)。
 部署端新增或修改表時,把 SSMS「Script Table as → CREATE To」的輸出存一份成
-`specs/tables/<schema>.<表名>.md`(一張表一個檔;可以包在 ```sql 圍欄裡,也可以不包)。
-用 `.md`:`specs/` 底下的 `.md` 本來就被當成規格——預掃略過、不會被拿去執行、
-MR 改到時列為「修改了規格」交人工。
+`specs/tables/<schema>.<表名>.md`(可包 SQL 圍欄)、`<schema>.<表名>.sql` 或 `<表名>.sql`。
+一張表一個檔。三種寫法都當成規格,MR 改到時列為「修改了規格」交人工。
 
 **原文不進沙盒、也不進 prompt**:只解析出每個欄位的名稱與型別,重新組成
 `CREATE TABLE [表] ([欄] 型別, ...)`。NOT NULL、DEFAULT、主鍵、外鍵、CHECK、UNIQUE、
@@ -13,10 +12,10 @@ IDENTITY(會擋住測資明確給值)、檔案群組等選項一律不帶;註解
 real 寫成 FLOAT,Unicode 與精度就變了)。
 
 不採用、而是記一條說明的情況(不猜):
-  * 檔名不是 `<schema>.<表名>.md`、檔裡沒有或不只一句 CREATE TABLE、表名與檔名不同
+  * 檔名不合格式、檔裡沒有或不只一句 CREATE TABLE、表名與檔名不同
   * 名稱不是英數字與底線(跟規格資料表定義的表名同一個標準)
   * 規則用到計算欄、或用到不支援的型別(timestamp / rowversion、xml、geography、自訂型別……)
-  * 同名的表有兩個 schema 的定義
+  * 同名的表有多份定義(包含 `.md` 與 `.sql` 同時存在)
 
 欄位很多的表(超過 TRIM_THRESHOLD 欄)只留**名稱在規則 SQL 裡以完整單字出現過**的欄位:
 測資每一列要依序給每一欄的值,90 多欄的表會讓測資生成的輸出過長。用文字比對而不是語法樹,
@@ -35,6 +34,8 @@ MAX_NOTES = 20
 
 _IDENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 _FILE = re.compile(r"specs/tables/([A-Za-z_][A-Za-z0-9_]*)\.([A-Za-z_][A-Za-z0-9_]*)\.md")
+_SQL_FILE = re.compile(r"specs/tables/(?:(?P<schema>[A-Za-z_][A-Za-z0-9_]*)\.)?"
+                       r"(?P<name>[A-Za-z_][A-Za-z0-9_]*)\.sql")
 _FENCE = re.compile(r"^[ \t]*```[^\n]*\n(.*?)^[ \t]*```", re.M | re.S)
 _GO = re.compile(r"^[ \t]*GO(?:[ \t]+\d+)?[ \t]*;?[ \t]*$", re.I | re.M)
 _CREATE = re.compile(r"\bCREATE\s+TABLE\b", re.I)
@@ -193,11 +194,21 @@ def _column(item: str):
     return ("col", name, base + args)
 
 
+def is_table_sql_path(path) -> bool:
+    return isinstance(path, str) and _SQL_FILE.fullmatch(path) is not None
+
+
+def is_table_path(path) -> bool:
+    # 保留舊的 .md 收件方式，檔名不合格式時由 load 回報。
+    return isinstance(path, str) and (is_table_sql_path(path) or (
+        path.startswith(TABLES_DIR + "/") and path.endswith(".md") and path.count("/") == 2))
+
+
 def parse_file(path: str, text: str) -> tuple[TableDef | None, str | None]:
     """一個表定義檔 → (TableDef, None) 或 (None, 不採用的原因)。"""
-    m = _FILE.fullmatch(path or "")
+    m = _FILE.fullmatch(path or "") or _SQL_FILE.fullmatch(path or "")
     if not m:
-        return None, "檔名不是 specs/tables/<schema>.<表名>.md"
+        return None, "檔名必須是 <schema>.<表名>.md、<schema>.<表名>.sql 或 <表名>.sql"
     schema, name = m.groups()
     if not isinstance(text, str) or len(text) > MAX_FILE_CHARS:
         return None, "檔案太大"
@@ -221,7 +232,7 @@ def parse_file(path: str, text: str) -> tuple[TableDef | None, str | None]:
     if names is None or len(names) > 2:
         return None, "表名不是英數字與底線,或帶了資料庫名"
     t_schema, t_name = (names if len(names) == 2 else ["dbo", names[0]])
-    if (t_schema.lower(), t_name.lower()) != (schema.lower(), name.lower()):
+    if t_name.lower() != name.lower() or (schema is not None and t_schema.lower() != schema.lower()):
         return None, "CREATE TABLE 的表名跟檔名不同"
     columns, computed, unsupported = [], [], []
     for item in _split_top(stmt[open_at + 1:close_at]):
@@ -241,12 +252,11 @@ def parse_file(path: str, text: str) -> tuple[TableDef | None, str | None]:
 
 def load(files: dict) -> tuple[dict, list[str]]:
     """{路徑: 內容} → ({表名(小寫): TableDef、AMBIGUOUS 或不採用的原因(字串)}, 說明)。
-    只看 specs/tables/ 直接一層的 .md。解析不了的檔以檔名的表名記下原因:規則有用到那張表
+    只看 specs/tables/ 直接一層的表定義檔。解析不了的檔以檔名的表名記下原因:規則有用到那張表
     時才寫進報告(用不到的表不必每次都提醒);檔名本身不合格式的,記在第二個回傳值。"""
     defs: dict = {}
     notes: list[str] = []
-    paths = sorted(p for p in files if isinstance(p, str) and p.startswith(TABLES_DIR + "/")
-                   and p.endswith(".md") and p.count("/") == 2)
+    paths = sorted(p for p in files if is_table_path(p))
     if len(paths) > MAX_TABLE_FILES:
         notes.append(f"specs/tables/ 有 {len(paths)} 個檔,超過上限 {MAX_TABLE_FILES},後面的沒有讀")
         paths = paths[:MAX_TABLE_FILES]
@@ -256,7 +266,7 @@ def load(files: dict) -> tuple[dict, list[str]]:
             continue                              # 這個 MR 刪掉的
         table, reason = parse_file(path, text)
         if table is None:
-            m = _FILE.fullmatch(path)
+            m = _FILE.fullmatch(path) or _SQL_FILE.fullmatch(path)
             if m is None:
                 notes.append(f"{_shown(path)}:{reason},沒有採用")
             else:

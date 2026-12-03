@@ -717,16 +717,21 @@ def test_fuzz_never_raises_and_never_returns_partial(seed):
 # ------------------------------------------------------------------ 模組邊界
 def test_module_imports_are_allowlisted():
     """處理不可信內容的模組不得悄悄獲得網路、子行程等能力;新增 import 要刻意更新這裡。"""
-    tree = ast.parse((PKG_ROOT / "orchestrator" / "archive.py").read_text(encoding="utf-8"))
-    imported = set()
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            imported |= {a.name.split(".")[0] for a in node.names}
-        elif isinstance(node, ast.ImportFrom):
-            imported.add(("." * node.level) + (node.module or "").split(".")[0])
+    def imports(filename):
+        tree = ast.parse((PKG_ROOT / "orchestrator" / filename).read_text(encoding="utf-8"))
+        imported = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                imported |= {a.name.split(".")[0] for a in node.names}
+            elif isinstance(node, ast.ImportFrom):
+                imported.add(("." * node.level) + (node.module or "").split(".")[0])
+        return imported
+
     # .error_text:例外轉成可以貼出去的文字(那個模組只匯入 __future__,見下一條),不帶來任何對外能力
-    assert imported == {"gzip", "io", "os", "shutil", "stat", "tarfile", "tempfile",
-                        "unicodedata", "dataclasses", ".error_text"}
+    # .table_defs 只共用表定義路徑白名單,同時確認它沒有引入檔案、網路或子行程能力。
+    assert imports("archive.py") == {"gzip", "io", "os", "shutil", "stat", "tarfile", "tempfile",
+                                     "unicodedata", "dataclasses", ".error_text", ".table_defs"}
+    assert imports("table_defs.py") == {"__future__", "re", "dataclasses"}
 
 
 def test_error_text_不匯入任何東西():

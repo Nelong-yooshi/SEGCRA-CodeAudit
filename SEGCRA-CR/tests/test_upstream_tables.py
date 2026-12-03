@@ -612,7 +612,23 @@ def test_整條審查_推不出來時寫出原因_照舊交人工(run, monkeypat
     assert sqls == []
     note = next(f for f in report["findings"] if f["title"] == _UPSTREAM_TITLE)
     assert "SANDBOX_MSSQL_PASSWORD" in note["detail"]
+    skipped = next(f for f in report["findings"] if f["title"] == pipeline._DBT_EXEC_NOTE_TITLE)
+    assert "缺少來源表" not in skipped["detail"]
     assert report["decision"] == "needs_human"
+
+
+@pytest.mark.parametrize("direct", [True, False])
+def test_沙盒未執行時列出缺少定義的來源表(run, direct):
+    target = "models/mrt_BIG.sql"
+    files = dict(RAW_FILES)
+    if direct:
+        files[target] = RAW_FILES["models/stg_a.sql"]
+    report, sqls = run([target], files)
+    note = next(f for f in report["findings"] if f["title"] == pipeline._DBT_EXEC_NOTE_TITLE)
+    assert note["severity"] == "info"
+    assert "缺少來源表 txn_raw 的資料表定義" in note["detail"]
+    assert "stg_a" not in note["detail"]
+    assert sqls == [] and report["decision"] == "needs_human"
 
 
 def test_沙盒說的缺欄位是裁掉的欄位時_不說成_SQL_的錯():

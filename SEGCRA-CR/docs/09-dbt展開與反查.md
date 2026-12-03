@@ -247,10 +247,11 @@ dbt 關閉時(一般 SQL repo、評測的非 dbt 題目)維持 MR 裡的 `R-` �
 `specs/tables/`;dbt 開啟時,審查會把規則用到的那幾張補進**執行驗證用的**規格(測資生成與
 dbt 展開都讀這一段;主審查的 prompt 不加)。
 
-**放置方式**:一張表一個檔,`specs/tables/<schema>.<表名>.md`,內容直接貼 SSMS「Script Table as →
-CREATE To」的輸出(可以包在 ```sql 圍欄裡,也可以不包)。新增或修改表(ALTER)時,把檔案更新成
-完整的最新 CREATE。用 `.md` 是因為 `specs/` 底下的 `.md` 本來就被當成規格:預掃略過、不會被拿去
-執行、MR 改到時列在「修改了規格」那條、交人工。
+**放置方式**:一張表一個 UTF-8 檔。既有的 SSMS「Script Table as → CREATE To」輸出可以直接存為
+`specs/tables/<表名>.sql` 或 `specs/tables/<schema>.<表名>.sql`。省略檔名的 schema 時,以 `CREATE TABLE`
+裡的 schema 為準。也可以繼續用 `specs/tables/<schema>.<表名>.md`,SQL 圍欄可省略。
+新增或修改表(ALTER)時,把檔案更新成完整的最新 CREATE。兩種副檔名都視為表定義,MR 改到時列在
+「修改了規格」那條、交人工。
 
 **怎麼用**
 
@@ -269,10 +270,10 @@ CREATE To」的輸出(可以包在 ```sql 圍欄裡,也可以不包)。新增或
 
 | 情況 | 說法 |
 |---|---|
-| 檔名不是 `<schema>.<表名>.md`、沒有或不只一句 CREATE TABLE、表名跟檔名不同、帶資料庫名 | 「…,沒有採用」並寫原因 |
+| 檔名不合表定義格式、沒有或不只一句 CREATE TABLE、表名跟檔名不同、帶資料庫名 | 「…,沒有採用」並寫原因 |
 | 表名或欄位名不是英數字與底線 | 同上 |
 | 規則用到計算欄、或用到不支援的型別(timestamp / rowversion、xml、geography、自訂型別、`INT(5)` 這種不合法的參數…) | 定義不完整,沒有採用 |
-| 同一個表名有不只一個定義檔(不同 schema) | 沒有採用 |
+| 同一個表名有不只一個定義檔(含不同 schema、同時放 `.md` 和 `.sql`) | 沒有採用 |
 
 沒採用的表照舊沒有定義,執行驗證跟以前一樣回報(例如測資建不起來),不會猜。dbt 關閉時不讀
 `specs/tables/`。

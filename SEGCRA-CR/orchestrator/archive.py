@@ -38,6 +38,8 @@ import tempfile
 import unicodedata
 from dataclasses import dataclass, field
 
+from .table_defs import is_table_sql_path
+
 # 上限(#15 條件 3):超過任何一項就整包失敗、交人工
 MAX_COMPRESSED_BYTES = 10 * 1024 * 1024   # 壓縮檔
 MAX_TAR_BYTES = 64 * 1024 * 1024          # 解壓後的整個 tar(含標頭與不收的檔案)
@@ -49,7 +51,7 @@ MAX_ERROR_CHARS = 300
 
 # 只收需要的副檔名(#15 條件 6),其餘一律丟棄。dbt 的屬性檔 .yml / .yaml 都可以
 ALLOWED_SUFFIXES = (".sql", ".yml", ".yaml")
-# 規格檔(specs/ 底下的 Markdown)。只有讀規格的呼叫端會指定,dbt 專案照舊只收上面三種
+# 規格檔(specs/ 底下的 Markdown 與指定路徑的表定義 SQL)。dbt 專案照舊只收上面三種。
 SPEC_SUFFIXES = (".md",)
 _SUFFIX_CHOICES = (ALLOWED_SUFFIXES, SPEC_SUFFIXES)
 
@@ -83,7 +85,7 @@ def extract_archive(data: bytes, prefixes: tuple[str, ...], *,
     prefixes       要收內容的目錄(相對專案根,例如 ("models", "macros"));目錄外的成員一律丟棄
     list_prefixes  只列檔名的目錄:底下所有非目錄成員(任何副檔名、含符號連結)的名稱放進
                    names;不解出、不讀內容。預設不列
-    suffixes       要收的副檔名:ALLOWED_SUFFIXES(預設,dbt 專案)或 SPEC_SUFFIXES(規格);
+    suffixes       要收的副檔名:ALLOWED_SUFFIXES(預設,dbt 專案)或 SPEC_SUFFIXES(規格,另收表定義 SQL);
                    只接受這兩組,其他值整包失敗
     任何失敗都收斂成 ok=False,不丟例外。
     """
@@ -253,7 +255,7 @@ def _select_members(tar: tarfile.TarFile, dirs: tuple[str, ...], list_dirs: tupl
         if m.type not in _REGULAR_TYPES:
             # 符號連結、硬連結、裝置檔、FIFO、稀疏檔……一律整包失敗(理由見模組說明)
             raise ArchiveError("指定目錄內含符號連結、硬連結或特殊檔案")
-        if not rel.lower().endswith(suffixes):
+        if not rel.lower().endswith(suffixes) and not (suffixes == SPEC_SUFFIXES and is_table_sql_path(rel)):
             continue                        # 不需要的副檔名:丟棄(例如 .md、.csv、.py)
         _split_relative(rel)                # 會解出的檔案:整條路徑嚴格檢查
         if m.size > MAX_FILE_BYTES:

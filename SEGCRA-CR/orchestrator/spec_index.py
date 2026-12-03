@@ -29,8 +29,9 @@ import re
 import unicodedata
 from dataclasses import dataclass, field
 
+from .table_defs import TABLES_DIR, is_table_path
+
 SPECS_DIR = "specs"
-TABLES_DIR = "specs/tables"                 # 表定義檔(見 table_defs)
 DEFAULT_MODEL_PATHS = ("models",)
 DEFAULT_MACRO_PATHS = ("macros",)
 # 程式檔:model 目錄底下的 SQL 與 Python model。其他(yml、csv…)不決定 project
@@ -130,8 +131,7 @@ def build_index(files: dict, *, prefix: str = "", model_paths=DEFAULT_MODEL_PATH
         if project is not None:
             by_project.setdefault(project, []).append(code)
     tables = {path: text for path, text in files.items()
-              if isinstance(path, str) and isinstance(text, str) and text
-              and path.startswith(TABLES_DIR + "/") and path.endswith(".md") and path.count("/") == 2}
+              if is_table_path(path) and isinstance(text, str) and text}
     return SpecIndex(specs=specs, by_project={k: tuple(sorted(v)) for k, v in by_project.items()},
                      prefix=prefix, model_paths=_dirs(model_paths) or DEFAULT_MODEL_PATHS,
                      macro_paths=_dirs(macro_paths), tables=tables)
@@ -333,5 +333,6 @@ def _local_specs(local_dir) -> dict:
     tables_dir = local_dir / "tables"
     if tables_dir.is_dir():
         files.update({f"{TABLES_DIR}/{p.name}": p.read_text(encoding="utf-8")
-                      for p in sorted(tables_dir.glob("*.md")) if p.is_file()})
+                      for p in sorted(tables_dir.iterdir()) if is_table_path(f"{TABLES_DIR}/{p.name}")
+                      and p.is_file()})
     return files

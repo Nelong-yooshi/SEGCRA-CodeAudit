@@ -117,6 +117,8 @@ def _spec_findings(report):
     ("specs/R-201.md", True), ("specs/sub/R-201.md", True), ("SPECS/R-201.MD", True),
     ("dbt/specs/mrt_x.md", True), ("specs\\R-201.md", True),
     ("specs/notes.txt", False), ("specs/evil.sql", False), ("specs/R-201.md.sql", False),
+    ("specs/tables/TXN_PS.sql", True), ("specs/tables/dbo.TXN_PS.sql", True),
+    ("specs/tables/sub/TXN_PS.sql", False), ("dbt/specs/tables/TXN_PS.sql", False),
     ("specs/sub/macro.SQL", False), ("specs/schema.yml", False), ("specs/", False),
     ("sql/rules/r201.sql", False), ("docs/specs.md", False), ("myspecs/R-201.md", False),
     ("specs.md", False), ("specs", False), ("", False), (None, False), (123, False),

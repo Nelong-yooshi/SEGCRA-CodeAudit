@@ -88,7 +88,9 @@ def test_without_schema_means_dbo():
     ("specs/tables/txn_log.md", SSMS, "檔名"),
     ("specs/tables/dbo.txn-log.md", SSMS, "檔名"),
     ("specs/tables/sub/dbo.txn_log.md", SSMS, "檔名"),
-    ("specs/tables/dbo.txn_log.sql", SSMS, "檔名"),
+    ("specs/tables/sub/dbo.txn_log.sql", SSMS, "檔名"),
+    ("specs/tables/other.sql", SSMS, "表名跟檔名不同"),
+    ("specs/tables/rpt.txn_log.sql", SSMS, "表名跟檔名不同"),
     (PATH, "# 只有說明", "找不到 CREATE TABLE"),
     (PATH, SSMS + "\nCREATE TABLE [dbo].[x]([a] int)\n", "不只一句"),
     ("specs/tables/dbo.other.md", SSMS, "表名跟檔名不同"),
@@ -103,6 +105,16 @@ def test_without_schema_means_dbo():
 def test_files_not_adopted(path, text, why):
     table, reason = parse_file(path, text)
     assert table is None and why in reason
+
+
+@pytest.mark.parametrize("path", ["specs/tables/dbo.txn_log.sql", "specs/tables/txn_log.sql"])
+def test_sql_uses_same_table_definition_as_markdown(path):
+    table, reason = parse_file(path, SSMS)
+    md_table, _ = parse_file(PATH, SSMS)
+    assert reason is None and table.source == path
+    assert (table.schema, table.name, table.columns) == (md_table.schema, md_table.name, md_table.columns)
+    defs, _ = load({PATH: SSMS, path: SSMS})
+    assert defs["txn_log"] is table_defs.AMBIGUOUS
 
 
 def test_comments_and_strings_do_not_break_parsing():
@@ -324,8 +336,9 @@ def test_notes_become_one_info_finding_and_record_is_overwritten():
         {"findings": [], "_repo_tables": None}
 
 
-def test_spec_change_finding_says_table_files_are_used():
-    mr = {"files": [{"path": "specs/tables/dbo.txn_log.md", "diff": "@@ -1 +1 @@\n+x",
+@pytest.mark.parametrize("path", [PATH, "specs/tables/txn_log.sql"])
+def test_spec_change_finding_says_table_files_are_used(path):
+    mr = {"files": [{"path": path, "diff": "@@ -1 +1 @@\n+x",
                      "full_content": SSMS},
                     {"path": "models/P01/x.sql", "diff": "@@ -1 +1 @@\n+x"}]}
     _with_index()
@@ -336,6 +349,13 @@ def test_spec_change_finding_says_table_files_are_used():
     detail = report["findings"][0]["detail"]
     assert "1 個表定義檔(specs/tables/)被修改" in detail and "審查沒有用到它們" not in detail
     assert "不會自動放行" in detail
+
+
+def test_table_sql_is_never_the_sql_under_test():
+    table = {"path": "specs/tables/txn_log.sql", "full_content": SSMS}
+    model = {"path": "specs/other.sql", "full_content": "SELECT 1"}
+    assert pipeline._mr_for_spec_exec({"files": [table]}, None)["files"] == []
+    assert pipeline._mr_for_spec_exec({"files": [model, table]}, None)["files"] == [model]
 
 
 def test_real_index_takes_tables_from_the_same_download(monkeypatch):
@@ -349,13 +369,14 @@ def test_real_index_takes_tables_from_the_same_download(monkeypatch):
     def download(sha, path, *, max_bytes):
         calls.append(path)
         return _tgz({"specs/a.md": "# a", PATH: SSMS, "specs/tables/x.sql": "CREATE TABLE x(a int)",
+                     "specs/not_a_table.sql": b"\xff", "specs/tables/sub/dbo.y.sql": b"\xff",
                      "specs/tables/sub/dbo.y.md": "CREATE TABLE dbo.y(a int)"})
     gitlab.pin_review_ref(SHA)
     try:
         idx = spec_index.load_index({}, real_mode=True, download=download)
     finally:
         gitlab.pin_review_ref(None)
-    assert calls == ["specs"] and set(idx.tables) == {PATH} and set(idx.specs) == {"a"}
+    assert calls == ["specs"] and set(idx.tables) == {PATH, "specs/tables/x.sql"} and set(idx.specs) == {"a"}
 
 
 def test_review_index_overlays_tables_changed_in_mr(tmp_path, monkeypatch):
@@ -363,10 +384,14 @@ def test_review_index_overlays_tables_changed_in_mr(tmp_path, monkeypatch):
     (tmp_path / "tables").mkdir()
     (tmp_path / "tables" / "dbo.old.md").write_text("CREATE TABLE dbo.old(a int)", encoding="utf-8")
     monkeypatch.setattr(spec_exec, "SPECS_DIR", tmp_path)
-    mr = {"files": [{"path": PATH, "full_content": SSMS, "diff": "@@ -0,0 +1 @@\n+x"},
+    sql_path = "specs/tables/txn_log.sql"
+    (tmp_path / "tables" / "dbo.txn_log.md").write_text(SSMS, encoding="utf-8")
+    (tmp_path / "tables" / "gone.sql").write_text("CREATE TABLE gone(a int)", encoding="utf-8")
+    mr = {"files": [{"path": sql_path, "old_path": PATH, "full_content": SSMS},
+                    {"path": "specs/tables/gone.sql", "deleted": True},
                     {"path": "specs/tables/dbo.old.md", "diff": "@@ -1 +0,0 @@\n-x"}]}
     idx = pipeline._load_spec_index(mr, {"enabled": True}, None)
-    assert set(idx.tables) == {PATH}
+    assert idx.tables == {sql_path: SSMS}
 
 
 def test_mock_index_reads_local_tables(tmp_path):
@@ -383,8 +408,9 @@ def test_mock_index_reads_local_tables(tmp_path):
 def test_review_feeds_table_definitions_to_test_generation(review, monkeypatch):
     """規格沒有資料表定義、specs/tables/ 有:測資生成拿到的規格要有那張表;報告記下來源。"""
     (spec_exec.SPECS_DIR / "tables").mkdir()
-    (spec_exec.SPECS_DIR / "tables" / "dbo.transactions.md").write_text(
-        "CREATE TABLE [dbo].[transactions]([account_no] [varchar](20) NOT NULL, [amount] [money])",
+    (spec_exec.SPECS_DIR / "tables" / "transactions.sql").write_text(
+        "CREATE TABLE [dbo].[transactions]([account_no] [varchar](20) NOT NULL, [amount] [money]);\n"
+        "GO\nALTER TABLE [dbo].[transactions] ADD CONSTRAINT [PK] PRIMARY KEY ([account_no]);",
         encoding="utf-8")
     seen = {}
 
@@ -397,5 +423,6 @@ def test_review_feeds_table_definitions_to_test_generation(review, monkeypatch):
     files = [{"path": "dbt_sub/models/P01/x.sql", "diff": FRAGMENT, "full_content": PLAIN_SQL}]
     report, _ = review(files, _Loader(_project(PLAIN_SQL)), cfg_dbt=cfg)
     assert "CREATE TABLE [transactions] ([account_no] VARCHAR(20), [amount] MONEY);" in seen["text"]
-    assert report["_repo_tables"]["tables"][0]["source"] == "specs/tables/dbo.transactions.md"
+    assert "ALTER TABLE" not in seen["text"]
+    assert report["_repo_tables"]["tables"][0]["source"] == "specs/tables/transactions.sql"
     assert "transactions" not in json.dumps(report.get("_spec_exec", {}).get("spec_code"))
