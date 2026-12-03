@@ -35,7 +35,7 @@ import yaml
 from sqlglot import exp
 
 from . import table_defs
-from .dbt_exec import RUN_STARTED_AT_UNVERIFIED, _tables_section, spec_tables, upstream_refs
+from .dbt_exec import RUN_STARTED_AT_UNVERIFIED, _tables_section, missing_table_name, spec_tables, upstream_refs
 from .dbt_render import model_alias
 from toolbox.sqltools import DIALECT
 
@@ -63,6 +63,10 @@ _NEUTRAL_KEYS = frozenset({"strategy", "unique_key", "updated_at", "check_cols",
 class UpstreamError(Exception):
     """推不出上游表結構的原因(給人看的一句話)。"""
 
+    def __init__(self, reason: str, *, missing_source: str | None = None):
+        super().__init__(reason)
+        self.missing_source = missing_source
+
 
 @dataclass
 class Snapshot:
@@ -86,6 +90,7 @@ class UpstreamResult:
     # model 本身不能執行驗證的原因(用到 run_started_at、增量、同名 macro):推上游時就知道了,
     # 之後展開會先撞到「上游的表不在規格裡」,那個說法是錯的,所以帶著這個原因給管線用
     blocked: str | None = None
+    missing_source: str | None = None                 # 已確定表名、但缺定義的 source() 表
 
 
 # ------------------------------------------------------------------ snapshot
@@ -323,7 +328,8 @@ def _plan(target: tuple, missing: tuple, tables: dict, database: str, project_kw
             kind, source = "model", (getattr(project, "files", {}) or {}).get(path, "")
         miss, why, sql = upstream_refs(path, source, tables, database, project_kwargs, certain)
         if miss is None:
-            raise UpstreamError(f"上游 {name} 展開不了:{why}")
+            raise UpstreamError(f"上游 {name} 展開不了:{why}",
+                                missing_source=missing_table_name(why, "source"))
         for m in miss:
             visit(m, depth + 1, chain + (name,))
         planned[name] = True
@@ -585,6 +591,8 @@ def build(path: str, source: str, spec_text: str, database: str, project_kwargs:
                 return UpstreamResult(spec_text, reason=f"snapshot {name} 的表結構無法確定:{snap.reason}")
         if isinstance(why, str) and _model_blocked(why):
             return UpstreamResult(spec_text, reason=why, blocked=why)
+        if missing_source := missing_table_name(why, "source"):
+            return UpstreamResult(spec_text, reason=why, missing_source=missing_source)
         return result
     if not missing:
         return result                      # 規格裡已經有全部的上游
@@ -632,7 +640,7 @@ def build(path: str, source: str, spec_text: str, database: str, project_kwargs:
                 out_ddl.append(_ddl(table, kept))
             result.tables.append(entry)
     except UpstreamError as e:
-        return UpstreamResult(spec_text, reason=str(e))
+        return UpstreamResult(spec_text, reason=str(e), missing_source=e.missing_source)
     finally:
         if session is not None:
             session.close()

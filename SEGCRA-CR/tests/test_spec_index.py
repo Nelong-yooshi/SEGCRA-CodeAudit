@@ -158,7 +158,7 @@ def _tgz(files: dict) -> bytes:
         top.type = tarfile.DIRTYPE
         tar.addfile(top)
         for name, content in files.items():
-            data = content.encode("utf-8")
+            data = content.encode("utf-8") if isinstance(content, str) else content
             ti = tarfile.TarInfo(f"proj-c3c3-specs/{name}")
             ti.size = len(data)
             tar.addfile(ti, io.BytesIO(data))

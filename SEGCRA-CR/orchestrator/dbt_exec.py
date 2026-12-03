@@ -80,6 +80,16 @@ def spec_tables(spec_text) -> dict:
 
 
 RUN_STARTED_AT_UNVERIFIED = "model 用到 run_started_at,審查不知道排程時間跟資料日期的關係"
+NO_TABLE_DDL = "規格的「資料表定義」段落沒有可以解析的 CREATE TABLE"
+
+
+def missing_table_name(reason: str | None, relation: str) -> str | None:
+    """只辨認 sandbox 展開器的缺表訊息，回傳可安全顯示的表名。"""
+    prefix = f"DbtRenderError: 規格的資料表定義沒有 {relation}() 指向的表:"
+    if not reason or not reason.startswith(prefix):
+        return None
+    name = reason[len(prefix):]
+    return name if _IDENT.fullmatch(name) else None
 
 
 def render_for_exec(path: str, source: str, spec_text: str, database: str,
@@ -93,7 +103,7 @@ def render_for_exec(path: str, source: str, spec_text: str, database: str,
         return None, "沒有 dbt 專案資訊,無法確定 source() / ref() 指向的表", ()
     tables = spec_tables(spec_text)
     if not tables:
-        return None, "規格的「資料表定義」段落沒有可以解析的 CREATE TABLE", ()
+        return None, NO_TABLE_DDL, ()
     rendered = render_model_isolated(path, source=source, database=database,
                                      sandbox_tables=tables,
                                      sandbox_upstream={"snapshots": tuple(snapshots)},

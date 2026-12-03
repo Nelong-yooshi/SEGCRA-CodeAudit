@@ -35,7 +35,7 @@ from .isolation import run_in_thread, run_isolated
 from .mr_fetch_error import mr_fetch_reason
 from .dbt_impact import DEFAULT_ISOLATED_MEMORY_MB, DEFAULT_ISOLATED_TIMEOUT_S, macros_referenced
 from .dbt_context import DbtContext, prepare_dbt_context
-from .dbt_exec import render_for_exec, spec_tables
+from .dbt_exec import NO_TABLE_DDL, missing_table_name, render_for_exec, spec_tables
 from .dbt_impact import path_kind
 from .dbt_hidden_writes import IN_TAGS, UNREACHED, UNVERIFIED, WRITE_KEYWORDS, find_hidden_writes
 from .dbt_render import is_dbt_template, render_model_isolated
@@ -1136,7 +1136,11 @@ def _mr_for_spec_exec(mr: dict, dbt_ctx: DbtContext | None) -> dict:
 
     規格檔不是待測的 SQL:run_spec_exec 取最後一個檔案的內容去執行,MR 同時改了規格與
     程式時,規格檔若排在後面會被當成 SQL。有程式檔時把規格檔拿掉;只有規格檔時不動
-    (沒有東西可以執行,照原本的方式回報)。"""
+    (沒有東西可以執行,照原本的方式回報)。表定義 .sql 一律從待執行檔案移除。"""
+    files = [f for f in mr.get("files", [])
+             if not (isinstance(f, dict) and table_defs.is_table_sql_path(f.get("path")))]
+    if len(files) != len(mr.get("files", [])):
+        mr = {**mr, "files": files}
     code_only = [f for f in mr.get("files", [])
                  if not (isinstance(f, dict) and _is_spec_path(f.get("path")))]
     if code_only and len(code_only) != len(mr.get("files", [])):
@@ -1192,12 +1196,14 @@ def _with_upstream_tables(exec_text, exec_mr: dict, dbt_ctx: DbtContext | None,
     if not result.tables and not result.reason:
         return exec_text, None
     return result.spec_text, {"tables": result.tables, "snapshots": list(result.snapshots),
-                              "reason": result.reason, "blocked": result.blocked}
+                              "reason": result.reason, "blocked": result.blocked,
+                              "missing_source": result.missing_source}
 
 
 def _dbt_exec_mr(exec_mr: dict, exec_text, spec_text, affected_specs: tuple[SpecForModels, ...],
                  dbt_ctx: DbtContext | None, dbt_cfg: dict | None,
-                 snapshots=(), blocked: str | None = None) -> tuple[dict, dict | None]:
+                 snapshots=(), blocked: str | None = None,
+                 missing_source: str | None = None) -> tuple[dict, dict | None]:
     """執行驗證要跑的檔案是 dbt model 時,先展開成沙盒用的純 SQL(見 dbt_exec)。
 
     要跑的是哪個檔案跟 run_spec_exec 一樣:最後一個有內容的檔案。它是取回的 dbt 專案裡的
@@ -1228,6 +1234,13 @@ def _dbt_exec_mr(exec_mr: dict, exec_text, spec_text, affected_specs: tuple[Spec
         # 推上游表時就知道 model 本身不能執行驗證(blocked)時用那個原因:展開會先撞到「上游的表
         # 不在規格裡」,說成缺表會讓人去補不需要的表
         record["reason"] = blocked or reason
+        if not blocked:
+            source_table = missing_table_name(reason, "source")
+            # ref() 的測資表尚未建出來時，指出推導時確認缺定義的來源表。
+            if missing_source and (reason == NO_TABLE_DDL or missing_table_name(reason, "ref")):
+                source_table = missing_source
+            if source_table:
+                record["reason"] = f"缺少來源表 {source_table} 的資料表定義"
         return exec_mr, record
     files[i] = {**f, "full_content": sql}
     record["ok"] = True
@@ -1923,7 +1936,9 @@ def _head_texts(files: list[dict], dbt_ctx: DbtContext | None) -> dict:
 
 def _is_spec_path(path) -> bool:
     """規格檔:repo 裡任何一層 specs/ 目錄底下的 .md(find_spec 讀的是 specs/<代碼>.md)。
-    只認 .md:規格檔不跑規則、不進執行驗證,放在 specs/ 底下的 .sql 不能因此躲過檢查。"""
+    另收 repo 根目錄 specs/tables/ 的表定義 SQL。其他 .sql 照常跑程式檢查。"""
+    if table_defs.is_table_sql_path(path):
+        return True
     norm = str(path or "").replace("\\", "/").lower()
     return (norm.startswith("specs/") or "/specs/" in norm) and norm.endswith(".md")
 
@@ -2013,18 +2028,20 @@ def _load_spec_index(mr: dict, dbt_cfg: dict, dbt_ctx: DbtContext | None) -> "sp
 
 
 def _table_versions_in_mr(mr: dict) -> dict:
-    """這個 MR 改到的表定義檔(specs/tables/ 底下的 .md):{路徑: 修改後的內容};刪掉的是空字串。
+    """這個 MR 改到的表定義檔:{路徑: 修改後的內容};刪掉或改名移走的是空字串。
     拿不到完整內容的不放(mock 模式照舊讀內建的那一份)。"""
     out = {}
     for f in mr.get("files", []):
         if not isinstance(f, dict):
             continue
         path = f.get("path")
-        if not (isinstance(path, str) and path.startswith(spec_index.TABLES_DIR + "/")
-                and path.endswith(".md") and path.count("/") == 2):
+        old_path = f.get("old_path")
+        if old_path != path and table_defs.is_table_path(old_path):
+            out.setdefault(old_path, "")
+        if not table_defs.is_table_path(path):
             continue
         text = f.get("full_content")
-        if _is_deleted(f.get("diff")):
+        if f.get("deleted") is True or _is_deleted(f.get("diff")):
             out[path] = ""
         elif isinstance(text, str) and text:
             out[path] = text
@@ -2079,7 +2096,8 @@ def _prepare_exec(exec_mr: dict, exec_text, spec_text, exec_specs, dbt_ctx, dbt_
     exec_text, upstream = _with_upstream_tables(exec_text, exec_mr, dbt_ctx, dbt_cfg)
     exec_mr, dbt_exec = _dbt_exec_mr(exec_mr, exec_text, spec_text, exec_specs, dbt_ctx, dbt_cfg,
                                      (upstream or {}).get("snapshots") or (),
-                                     (upstream or {}).get("blocked"))
+                                     (upstream or {}).get("blocked"),
+                                     (upstream or {}).get("missing_source"))
     return exec_mr, exec_text, repo_tables, upstream, dbt_exec
 
 
@@ -2550,7 +2568,7 @@ def enforce_spec_change(report: dict, mr: dict) -> dict:
                    + ",無法確認審查讀到的是不是修改後的版本,也沒有檢查規格前後是否一致;")
     elif versions:
         detail += "審查與執行驗證以這個 MR 修改後的規格為準;"
-    tables = (sum(f.get("path", "").startswith(spec_index.TABLES_DIR + "/") for f in spec_files)
+    tables = (sum(table_defs.is_table_path(f.get("path")) for f in spec_files)
               if spec_index.current_index() is not None else 0)
     if tables:
         # dbt 開啟時,specs/tables/ 的表定義會被拿去建執行驗證的測資表(見 table_defs)
