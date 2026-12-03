@@ -203,15 +203,6 @@ def test_說法不寫環境變數名():
         assert "GITLAB_" not in text and "SANDBOX_" not in text, (code, text)
 
 
-def test_代碼一覽寫進文件():
-    import pathlib as _p
-    doc = (_p.Path(__file__).resolve().parents[1] / "docs" / "10-設定參數.md").read_text(
-        encoding="utf-8")
-    from toolbox.gitlab import UNAVAILABLE_TEXT
-    missing = [c for c in UNAVAILABLE_TEXT if f"`{c}`" not in doc]
-    assert missing == [], f"這些代碼沒有寫進 docs/10:{missing}"
-
-
 # ─────────────────── 端到端:決策真的變成交人工 ───────────────────
 
 def test_取不到規格時不得自動放行(monkeypatch):

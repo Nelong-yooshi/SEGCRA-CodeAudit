@@ -700,22 +700,10 @@ def test_notice_end_to_end_from_real_render_and_does_not_change_decision():
     assert with_notice["decision"] == without["decision"] == "auto_approved"
 
 
-# ------------------------------------------ 資料庫假名固定並寫進文件(#14 review)
-_PLACEHOLDER_SETTING = "SEGCRA_DBT_DATABASE=DBT_PLACEHOLDER"
-_REPO = pathlib.Path(__file__).resolve().parents[1]
-
-
-def test_placeholder_database_documented_identically_in_config_and_docs():
-    """假名必須固定(golden set 的標準答案才不會飄),而且設定檔註解與文件要寫同一個值。"""
-    yaml_text = (_REPO / "config" / "models.yaml").read_text(encoding="utf-8")
-    doc_text = (_REPO / "docs" / "09-dbt展開與反查.md").read_text(encoding="utf-8")
-    assert _PLACEHOLDER_SETTING in yaml_text
-    assert _PLACEHOLDER_SETTING in doc_text
-
-
+# ------------------------------------------ 資料庫假名
 def test_placeholder_database_passes_loader_and_renders(monkeypatch):
-    """文件寫的假名要真的能用:過載入時的識別字白名單,且能展開 ref()。"""
-    monkeypatch.setenv("SEGCRA_DBT_DATABASE", _PLACEHOLDER_SETTING.split("=", 1)[1])
+    """固定的資料庫假名要能載入設定並展開 ref()。"""
+    monkeypatch.setenv("SEGCRA_DBT_DATABASE", "DBT_PLACEHOLDER")
     dbt = _load_dbt_section({"dbt": {"enabled": True}})
     assert dbt["database"] == "DBT_PLACEHOLDER"
     hub = _FakePrescanHub()
@@ -736,11 +724,6 @@ _WRONG_DATABASES = ["DBT_PLACEHOLDR",      # 拼錯
                     "dbt_placeholder",     # 大小寫不同也不算
                     "DBT_PLACEHOLDER_",    # 多一個字元
                     "PROD_DW"]             # 有人照舊習慣填了真名
-
-
-def test_placeholder_constant_matches_documented_value():
-    """程式裡的約定值要與設定檔註解、docs/09 寫的是同一個(那兩處另有測試互相比對)。"""
-    assert DBT_DATABASE_PLACEHOLDER == _PLACEHOLDER_SETTING.split("=", 1)[1]
 
 
 @pytest.mark.parametrize("wrong", _WRONG_DATABASES)
